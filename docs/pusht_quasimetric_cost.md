@@ -1,10 +1,11 @@
 # Minimum-step (quasimetric) goal cost on PushT
 
-**Status:** trained once (`results/pusht_quasimetric_cost/seed_20261201`, commit
-`f121655`) and analysed on the dev banks and branching copies in
-`code/debug/temporal_cost.ipynb`. It failed the branching check, so by the plan
-below it stops here. Its λ = 0.2 blend with MSE is the strongest dev result on the
-branch, but nothing has been run on the evaluation seeds.
+**Status:** trained twice and analysed on the dev banks and branching copies in
+`code/debug/temporal_cost.ipynb` (Steps 2–11). A retrain with a faster multiplier
+beats the temporal cost at comparing branches at every checkpoint, but never MSE,
+and its probe results do not beat MSE either. Checkpoints that enforce the step
+rule better do worse, so the shortest-path explanation does not hold up. Nothing
+has been run on the evaluation seeds.
 
 ## Why
 
@@ -181,7 +182,7 @@ steps 3 and 4 have not been run.
    20261108–12. The pass rule is written down beforehand, the same as before: an
    interval above zero and at least 3 of 5 banks favoring the new cost over MSE.
 
-## Results
+## Results: first run
 
 One model, `seed_20261201`: 20,000 steps on all 18,685 training episodes, 5.6 hours
 on the RTX 5070 Ti. All numbers come from `code/debug/temporal_cost.ipynb` (dev banks
@@ -214,7 +215,7 @@ Frames *k* steps nearer the same goal scored lower, 21 validation episodes:
 
 The temporal cost is trained on exactly this and wins.
 
-### Branching check: fails the stop rule
+### Branching check: the first run fails the stop rule
 
 216 tasks over 8 training scenes: candidates are 100 copies of a scene at time
 *t*, the goal is one copy's frame at *t + g*, graded by T error.
@@ -265,22 +266,77 @@ branch with an interval above zero. But λ is the best of five values on three
 banks, and the temporal blend (λ = 0.5: +1.68 [−0.25, +4.41] on these banks)
 failed on the evaluation seeds.
 
+## Retrain with a faster multiplier
+
+`code/configs/pusht_quasimetric_cost_fast_multiplier.yaml` changes one setting:
+`multiplier_learning_rate` 3e-3 instead of 3e-4. Same data, seed, network and steps;
+5.5 hours at commit `1c22928`. Output:
+`results/pusht_quasimetric_cost/fast_multiplier_seed_20261201`, with a checkpoint every
+1,000 steps. Notebook Step 11.
+
+### Training: the rule now holds on training batches, not on unseen episodes
+
+| Step | Multiplier | Violation, training batch | Violation, validation | Mean step | 90th-pct step |
+|---|---|---|---|---|---|
+| 1,000 | 2.4 | 4.01 | 3.29 | 1.63 | 2.95 |
+| 5,000 | 8.5 | 0.23 | 0.24 | 0.84 | 1.41 |
+| 11,000 | 17.2 | 0.11 | 0.16 | 0.83 | 1.47 |
+| 20,000 | 29.2 | 0.04 | 0.26 | 0.81 | 1.45 |
+
+The limit is slack² = 0.0625. On training batches the rule holds at steps 14,000,
+18,000 and 20,000. On validation episodes it stays 2.5–4× over the limit, and the
+multiplier was still rising at the end. The mean recorded step now sits near 1, but
+the rule only caps steps from above: the 10th percentile is about 0.27, so short
+distances vary about fivefold.
+
+### All 20 checkpoints: better than temporal at branching, not because of the rule
+
+Every checkpoint was scored on the branching copies and the dev probe (notebook
+Step 11; features shared, so the checkpoints see identical candidates).
+
+| | MSE | Temporal | First run | Fast multiplier, 20 checkpoints |
+|---|---|---|---|---|
+| Branching, rank correlation of nearest 16 | **0.32** | 0.10 | 0.10 | 0.12–0.25 (best: step 1,000) |
+| Probe regret | **7.30** | 10.41 | 10.54 | 9.6–14.5 (best: step 2,000) |
+
+- **All 20 checkpoints beat the temporal cost at branching; none beats MSE.** The
+  best probe regret (9.6) beats the temporal cost but not MSE.
+- **Enforcing the rule does not explain it.** Across the checkpoints, validation
+  violation correlates *positively* with branching (ρ = +0.53, p = 0.015): the
+  earliest checkpoints, which still break the rule about as badly as the first
+  run's final weights, rank branches best. Branching gets worse with training
+  (ρ = −0.56, p = 0.010), and probe regret tends to as well (ρ = +0.42, p = 0.06).
+- **One checkpoint is not a result.** Checkpoints differ by about as much as the
+  methods. An earlier version of this doc reported step 11,000 alone (0.23, chosen
+  by lowest validation violation) as passing the stop rule; scoring all 20 showed
+  it was neither special nor evidence for the rule.
+
+Both runs ignore the photo's agent (`agent_weight` ≈ 0). The best blend with MSE
+improves dev regret by about the same amount whichever quasimetric model is used
+(+1.65 to +1.96 for the first run, step 11,000 and the final weights), so the
+blend's gain does not track the quasimetric cost's quality.
+
 ## Conclusion
 
-Targeting the fewest steps instead of elapsed time did not fix branch
-comparison in this run: on real branching trajectories the quasimetric cost ranks
-the nearest candidates no better than the temporal cost, and both trail MSE. It
-did change one thing. It ignores the agent in the goal photo, which raises photo
-agreement and success over the temporal cost, but loses the agent-matched case.
+Targeting the fewest steps instead of elapsed time has not produced a better
+planning cost. The faster-multiplier run compares branching candidates better than
+the temporal cost at every checkpoint (0.12–0.25 vs 0.10) but never as well as MSE
+(0.32), and none of its checkpoints beats MSE on the probe. The improvement over the
+first run is largest early in training and shrinks as the step rule tightens, so it
+is not explained by better shortest paths; what the faster multiplier changes early
+on is still unexplained. What the quasimetric cost does consistently is ignore the
+agent in the goal photo, which raises photo agreement.
 
-Two things remain open:
+Open directions, if this is pursued further:
 
-1. **The step rule.** Recorded steps cost about 1.6, not 1, so the shortest-path
-   property was never really in place, and the branching check is not yet a
-   fair test of the idea. A retrain with a faster multiplier (its own learning
-   rate, or a higher start) can reuse the feature cache.
-2. **The λ = 0.2 blend.** It would need a frozen, one-time run on the evaluation
-   seeds, with the pass rule written down first.
+1. **Why early checkpoints do better.** Compare step 1,000 with the final weights:
+   short-distance spread, and whether tightening the rule collapses short steps
+   (the 10th-percentile recorded step ends at about 0.27).
+2. **Precise short distances.** A lower bound on recorded steps as well as the
+   upper bound, so one step costs close to one.
+3. **The blend.** Every quasimetric blend improves dev regret by about 1.7–2.0, but
+   the temporal blend looked the same and failed on the evaluation seeds. It would
+   need a frozen, one-time run with the pass rule written down first.
 
 <!-- ## Figures
 

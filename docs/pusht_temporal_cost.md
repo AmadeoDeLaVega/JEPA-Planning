@@ -311,11 +311,11 @@ on what the probe grades and drop the idea of a temporal cost.
 
 The follow-up keeps transition data but changes the target from elapsed time to
 the fewest steps. A quasimetric cost, which obeys the triangle inequality,
-stitches recorded steps across episodes. In its first run it did not compare
-branches any better (rank correlation among the 16 nearest branching candidates
-0.10, the same as the temporal cost), although it ignores the goal photo's agent
-and its λ = 0.2 blend with MSE improved dev-bank regret. Its step rule never
-fully held, so the idea is not yet fairly tested. See
+stitches recorded steps across episodes. A retrain with a faster multiplier
+compares branching candidates better than the temporal cost at every checkpoint
+(rank correlation among the 16 nearest 0.12–0.25 vs 0.10) but never as well as MSE
+(0.32), and it does not beat MSE on the probe. Enforcing its step rule more tightly
+made it worse, not better. It ignores the goal photo's agent. See
 `docs/pusht_quasimetric_cost.md`.
 
 In closed loop the temporal cost alone was clearly worse. The blend was
