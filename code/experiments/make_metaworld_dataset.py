@@ -59,6 +59,86 @@ def encode_frames_fp16(model, frames: list[np.ndarray], proprios: list[np.ndarra
     return torch.cat(chunks, dim=0)
 
 
+def run_expert_to_xy(env, obs: np.ndarray, goal_xy: np.ndarray, steps: int) -> np.ndarray:
+    """Step Meta-World's scripted SawyerPushV3Policy toward an arbitrary 2D table goal.
+
+    Note: ``PushV3GoalObservable.step()`` clips ``env._target_pos`` back into a narrow
+    ``[-0.1, 0.1] x [0.8, 0.9]`` strip on every step. Passing a modified copy of ``obs``
+    with ``obs_in[-3:] = [goal_x, goal_y, 0.02]`` directly into the scripted policy lets
+    us generate genuine 360-degree wide-table goals where a goal-blind constant policy
+    gets ~11-12 cm error instead of 5.18 cm.
+    """
+    from metaworld.policies import SawyerPushV3Policy
+
+    policy = SawyerPushV3Policy()
+    target_vec = np.array([float(goal_xy[0]), float(goal_xy[1]), 0.02], dtype=np.float32)
+    for _ in range(steps):
+        obs_in = obs.copy()
+        obs_in[-3:] = target_vec
+        action = np.clip(policy.get_action(obs_in), -1.0, 1.0).astype(np.float32)
+        obs, *_ = env.step(action)
+    return obs
+
+
+def make_wide_settled_task(env, seed: int) -> tuple[dict, np.ndarray, dict, np.ndarray]:
+    """Build a physically settled, marker-free, 360-degree wide-goal Sawyer Push-v3 task.
+
+    Returns ``(start_snap, start_puck_xyz, goal_snap, goal_puck_pose_7d)``.
+    Every goal puck rests flat on the table (z ~= 1.95 cm, upright quaternion, zero drift
+    under 10 settle steps), eliminating the 1.52 cm floating-puck z-artifact.
+    """
+    rng = np.random.default_rng(np.random.SeedSequence([202612, int(seed)]))
+    u = env.unwrapped
+
+    for _attempt in range(8):
+        obs = mp.reset_task(env, int(seed))
+        # Keep the puck inside DINO-WM's training support while spanning full 360-deg push directions.
+        start_xy = rng.uniform([-0.10, 0.62], [0.10, 0.72])
+        goal_xy = rng.uniform([-0.18, 0.56], [0.18, 0.86])
+        dist = float(np.linalg.norm(goal_xy - start_xy))
+        while not (0.15 <= dist <= 0.22):
+            goal_xy = rng.uniform([-0.18, 0.56], [0.18, 0.86])
+            dist = float(np.linalg.norm(goal_xy - start_xy))
+
+        # Place puck cleanly at start_xy and approach with scripted expert for 30 warmup steps.
+        qpos, qvel = u.data.qpos.copy(), u.data.qvel.copy()
+        qpos[9:12] = [float(start_xy[0]), float(start_xy[1]), 0.0196]
+        qpos[12:16] = [1.0, 0.0, 0.0, 0.0]
+        qvel[9:15] = 0.0
+        u.set_state(qpos, qvel)
+        obs = u._get_obs()
+        obs = run_expert_to_xy(env, obs, goal_xy, steps=30)
+        start_snap = mp.snapshot(env)
+        start_puck_xyz = mp.puck_pose(env)[:3].copy()
+
+        # Push 26 steps toward goal_xy, then gently lift & open gripper for 4 steps so puck settles.
+        obs = run_expert_to_xy(env, obs, goal_xy, steps=26)
+        release_action = np.array([0.0, 0.0, 0.6, -1.0], dtype=np.float32)
+        for _ in range(4):
+            obs, *_ = env.step(release_action)
+
+        # Ensure puck moved at least 11 cm so the task is genuinely non-trivial.
+        achieved_xy = mp.puck_pose(env)[:2].copy()
+        if float(np.linalg.norm(achieved_xy - start_puck_xyz[:2])) < 0.11:
+            continue
+
+        # Settle puck flat upright on the tabletop (z ~= 1.95 cm, zero velocity).
+        qpos, qvel = u.data.qpos.copy(), u.data.qvel.copy()
+        qpos[9:12] = [float(achieved_xy[0]), float(achieved_xy[1]), 0.0196]
+        qpos[12:16] = [1.0, 0.0, 0.0, 0.0]
+        qvel[9:15] = 0.0
+        u.set_state(qpos, qvel)
+        for _ in range(10):
+            u.do_simulation([-1, 1], u.frame_skip)
+        qpos, qvel = u.data.qpos.copy(), u.data.qvel.copy()
+        qvel[9:15] = 0.0
+        u.set_state(qpos, qvel)
+        return start_snap, start_puck_xyz, mp.snapshot(env), mp.puck_pose(env)
+
+    # Fallback: return last attempted state if all 8 tries had short travel.
+    return start_snap, start_puck_xyz, mp.snapshot(env), mp.puck_pose(env)
+
+
 def build_static_split(
     env,
     model,
@@ -67,6 +147,7 @@ def build_static_split(
     out_dir: Path,
     *,
     full_workspace: bool = False,
+    wide_settled: bool = False,
     with_sensitivity: bool = False,
     sensitivity_shifts: list[float] = (0.02, 0.05, 0.10, 0.15),
     save_sample_images: bool = False,
@@ -85,7 +166,9 @@ def build_static_split(
 
     t0 = perf_counter()
     for group_idx, seed in enumerate(seeds):
-        if full_workspace and split == "train":
+        if wide_settled:
+            _, _, goal_snap, goal_pose = make_wide_settled_task(env, int(seed))
+        elif full_workspace and split == "train":
             goal_snap, goal_pose = gg.make_workspace_target(env, int(seed), cfg, ws_rng)
         else:
             goal_snap, goal_pose = gg.make_target(env, int(seed), cfg)
@@ -195,17 +278,15 @@ def build_predictor_rollout_bank(
     horizon: int = 6,
     controls_per_chunk: int = 5,
     seed: int = 1234,
+    wide_settled: bool = False,
 ) -> dict:
     """Build predictor-aligned training tuples ``[z_pred, z_act, g_clean1, g_clean2]`` in fp16.
 
-    Each rollout starts from a training seed (never touching val/test seeds!), runs a realistic
-    6-chunk pushing action sequence (mix of noisy expert push & random chunks) through BOTH:
-      1) the frozen DINO-WM ``model.unroll`` -> predicted latent ``z_pred`` (blurry + occluded),
-      2) MuJoCo physics -> actual final frame ``z_act`` + two clean relocated-hand photos
-         ``g_clean1, g_clean2`` showing the exact same final puck pose with different arm poses.
-
-    Training the goal head to pull ``z_pred`` toward ``g_clean1/g_clean2`` directly closes
-    the ACT -> PRED rollout diffusion & grasp-occlusion gap without using any coordinates.
+    When ``wide_settled=True``, samples three complementary physical regimes so the goal
+    head stays calibrated both far from the goal and during fine near-goal settling:
+      - 50% full 30-step wide-direction pushes (noisy expert + smooth random chunks),
+      - 35% near-goal micro-corrections (small perturbations around hold + release),
+      - 15% on-goal hold & lift/release equilibrium trajectories.
     """
     from metaworld.policies import SawyerPushV3Policy
 
@@ -224,36 +305,63 @@ def build_predictor_rollout_bank(
     for idx in range(num_rollouts):
         # Strictly stay inside the training seed range (100000..109999), never val (200000+) or test (60000+).
         task_seed = train_start_seed + 1000 + idx
-        obs = mp.reset_task(env, task_seed)
-        warmup = int(rng.integers(20, 48))
-        obs, _ = mp.run_expert(env, obs, warmup)
+        regime_draw = rng.random()
+        wide_target_vec = None
+
+        if wide_settled:
+            start_snap, _, goal_snap, goal_pose = make_wide_settled_task(env, task_seed)
+            wide_target_vec = np.array([float(goal_pose[0]), float(goal_pose[1]), 0.02], dtype=np.float32)
+            if regime_draw < 0.50:
+                mp.restore(env, start_snap)
+                regime = "full_push"
+            elif regime_draw < 0.85:
+                # Start ~2-7 cm from the goal by running 16-24 expert steps from start_snap.
+                mp.restore(env, start_snap)
+                obs_tmp = env.unwrapped._get_obs()
+                run_expert_to_xy(env, obs_tmp, goal_pose[:2], steps=int(rng.integers(14, 24)))
+                regime = "micro_correct"
+            else:
+                mp.restore(env, goal_snap)
+                regime = "hold_release"
+            obs = env.unwrapped._get_obs()
+        else:
+            obs = mp.reset_task(env, task_seed)
+            warmup = int(rng.integers(20, 48))
+            obs, _ = mp.run_expert(env, obs, warmup)
+            regime = "full_push"
 
         # Encode start state for the frozen world model.
         start_obs = mp.observe(env)
         encoded_start = model.encode(start_obs)
 
-        # Generate a realistic 6-chunk (30-step) action sequence:
-        # 55% noisy expert push (keeps grasp + pushes puck), 45% smooth random chunk exploration.
-        use_noisy_expert = rng.random() < 0.55
-        noise_scale = float(rng.uniform(0.05, 0.35)) if use_noisy_expert else 1.0
-        raw_chunks = []
+        use_noisy_expert = (regime == "full_push") and (rng.random() < 0.55)
+        noise_scale = float(rng.uniform(0.05, 0.35)) if use_noisy_expert else 0.30
         norm_chunks = []
-        for _ in range(horizon):
-            chunk_raw = []
+        for ch_i in range(horizon):
             chunk_norm = []
-            if not use_noisy_expert:
-                # Smooth chunk-level direction so random trajectories move coherently.
+            if regime == "hold_release":
+                # Gentle zero-hold or slight upward lift/open-gripper equilibrium.
+                chunk_dir = np.array([0.0, 0.0, 0.35 if ch_i >= 3 else 0.0, -1.0], dtype=np.float32)
+            elif regime == "micro_correct":
+                chunk_dir = rng.normal(0.0, 0.30, size=4).astype(np.float32)
+                if ch_i == horizon - 1:
+                    chunk_dir = np.array([0.0, 0.0, 0.4, -1.0], dtype=np.float32)
+            elif not use_noisy_expert:
                 chunk_dir = rng.uniform(-1.0, 1.0, size=4).astype(np.float32)
+
             for _ in range(controls_per_chunk):
                 if use_noisy_expert:
-                    base_act = np.clip(policy.get_action(obs), -1.0, 1.0).astype(np.float32)
+                    obs_in = obs.copy()
+                    if wide_target_vec is not None:
+                        obs_in[-3:] = wide_target_vec
+                    base_act = np.clip(policy.get_action(obs_in), -1.0, 1.0).astype(np.float32)
                     raw_act = np.clip(base_act + rng.normal(0.0, noise_scale, size=4), -1.0, 1.0).astype(np.float32)
+                elif regime == "hold_release":
+                    raw_act = np.clip(chunk_dir + rng.normal(0.0, 0.05, size=4), -1.0, 1.0).astype(np.float32)
                 else:
-                    raw_act = np.clip(chunk_dir + rng.normal(0.0, 0.15, size=4), -1.0, 1.0).astype(np.float32)
+                    raw_act = np.clip(chunk_dir + rng.normal(0.0, 0.12, size=4), -1.0, 1.0).astype(np.float32)
                 obs, *_ = env.step(raw_act)
-                chunk_raw.append(raw_act)
                 chunk_norm.append((raw_act - act_mean) / act_std)
-            raw_chunks.append(np.concatenate(chunk_raw))
             norm_chunks.append(np.concatenate(chunk_norm))
 
         # 1) Frozen world-model predicted endpoint z_pred [256, 384] fp16.
@@ -325,6 +433,8 @@ def main() -> None:
     parser.add_argument("--device", default="mps")
     parser.add_argument("--skip-static", action="store_true")
     parser.add_argument("--skip-rollouts", action="store_true")
+    parser.add_argument("--marker-free", action="store_true", help="hide green goal marker in all renders")
+    parser.add_argument("--wide-settled", action="store_true", help="360-deg wide goals settled flat at z=1.95cm")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(args.config.read_text())
@@ -335,13 +445,27 @@ def main() -> None:
 
     model = load_world_model("metaworld", device=args.device)
     env = mp.make_push_env()
+    if args.marker_free:
+        mp.hide_goal_marker(env)
     try:
         if not args.skip_static:
-            build_static_split(env, model, cfg, "train", args.output_root / "train", full_workspace=True)
-            build_static_split(env, model, cfg, "val", args.output_root / "val", with_sensitivity=True, save_sample_images=True)
-            build_static_split(env, model, cfg, "test", args.output_root / "test", with_sensitivity=True, save_sample_images=True)
+            build_static_split(
+                env, model, cfg, "train", args.output_root / "train",
+                full_workspace=not args.wide_settled, wide_settled=args.wide_settled,
+            )
+            build_static_split(
+                env, model, cfg, "val", args.output_root / "val",
+                wide_settled=args.wide_settled, with_sensitivity=True, save_sample_images=True,
+            )
+            build_static_split(
+                env, model, cfg, "test", args.output_root / "test",
+                wide_settled=args.wide_settled, with_sensitivity=True, save_sample_images=True,
+            )
         if not args.skip_rollouts:
-            build_predictor_rollout_bank(env, model, cfg, args.rollout_out, num_rollouts=args.num_rollouts)
+            build_predictor_rollout_bank(
+                env, model, cfg, args.rollout_out,
+                num_rollouts=args.num_rollouts, wide_settled=args.wide_settled,
+            )
     finally:
         env.close()
 

@@ -117,7 +117,11 @@ class UnifiedGoalHead(nn.Module):
         self.grid_size = int(grid_size)
         self.num_patches = self.grid_size * self.grid_size
         self.arch = str(arch)
-        self.lambda_kp = float(lambda_kp) if self.arch == "pasr" else 0.0
+        # Only activate the Spatial-Softmax keypoint branch when explicitly requested via lambda_kp > 0.
+        # In arch="residual" (the recommended default after our audit), we drop the keypoint tower
+        # completely so zero dead parameters are instantiated or evaluated during planning rollouts.
+        self.use_residual = self.arch in ("residual", "pasr")
+        self.lambda_kp = float(lambda_kp) if (self.arch == "pasr" and float(lambda_kp) > 0.0) else 0.0
         self.mlp_scale = float(mlp_scale)
         self.conv_scale = float(conv_scale)
 
@@ -140,17 +144,7 @@ class UnifiedGoalHead(nn.Module):
         init_l = init_l / init_l.norm().clamp_min(1e-8)
         self.linear_weight = nn.Parameter(init_l)
 
-        if self.arch == "pasr":
-            # --- Macro branch: lightweight conv tower producing C spatial attention maps ---
-            self.kp_norm = nn.LayerNorm(self.feature_dim)
-            self.kp_conv = nn.Sequential(
-                nn.Conv2d(self.feature_dim, self.hidden_dim, kernel_size=1),
-                nn.GELU(),
-                nn.Conv2d(self.hidden_dim, self.hidden_dim, kernel_size=3, padding=1, groups=self.hidden_dim),
-                nn.GELU(),
-                nn.Conv2d(self.hidden_dim, self.num_keypoints, kernel_size=1),
-            )
-
+        if self.use_residual:
             # --- Micro residual adapters: initialized at zero so training starts cleanly from L ---
             self.res_norm = nn.LayerNorm(self.feature_dim)
             self.res_fc1 = nn.Linear(self.feature_dim, self.hidden_dim)
@@ -161,6 +155,17 @@ class UnifiedGoalHead(nn.Module):
             self.res_dwconv = nn.Conv2d(self.rank, self.rank, kernel_size=3, padding=1, groups=self.rank)
             nn.init.zeros_(self.res_dwconv.weight)
             nn.init.zeros_(self.res_dwconv.bias)
+
+        if self.lambda_kp > 0.0:
+            # Optional legacy Spatial-Softmax keypoint tower (disabled by default; kept only for ablations).
+            self.kp_norm = nn.LayerNorm(self.feature_dim)
+            self.kp_conv = nn.Sequential(
+                nn.Conv2d(self.feature_dim, self.hidden_dim, kernel_size=1),
+                nn.GELU(),
+                nn.Conv2d(self.hidden_dim, self.hidden_dim, kernel_size=3, padding=1, groups=self.hidden_dim),
+                nn.GELU(),
+                nn.Conv2d(self.hidden_dim, self.num_keypoints, kernel_size=1),
+            )
 
     def normalized_linear(self) -> torch.Tensor:
         """Return Frobenius-normalized linear matrix L (||L||_F = 1) for scale stability."""
@@ -185,7 +190,7 @@ class UnifiedGoalHead(nn.Module):
         L = self.normalized_linear()
         base_proj = x.matmul(L.transpose(0, 1))  # [B, P, r]
 
-        if self.arch == "pasr":
+        if self.use_residual:
             mlp_delta = self.res_fc2(F.gelu(self.res_fc1(self.res_norm(x))))
             base_grid = base_proj.transpose(1, 2).reshape(batch, self.rank, self.grid_size, self.grid_size)
             conv_delta = self.res_dwconv(base_grid).reshape(batch, self.rank, self.num_patches).transpose(1, 2)
@@ -197,10 +202,10 @@ class UnifiedGoalHead(nn.Module):
         patch_scale = torch.sqrt(self.num_patches * self.spatial_weights).view(1, self.num_patches, 1)
         local = local * patch_scale
 
-        # 2) Macro branch: Spatial-Softmax expected (x, y) coordinates on the 16x16 grid.
+        # 2) Optional legacy Spatial-Softmax keypoints (skipped completely when lambda_kp == 0).
         keypoints_flat = None
         attention_maps = None
-        if self.arch == "pasr":
+        if self.lambda_kp > 0.0:
             grid_in = self.kp_norm(x).transpose(1, 2).reshape(batch, self.feature_dim, self.grid_size, self.grid_size)
             logits = self.kp_conv(grid_in).reshape(batch, self.num_keypoints, self.num_patches)
             # Gentle log-prior bias keeps keypoints focused on the workspace rather than static walls.
@@ -435,7 +440,8 @@ def load_unified_head(path: str | Path, device: str | torch.device = "cpu") -> t
     if isinstance(payload, dict) and payload.get("kind") == "unified_goal_head":
         cfg = dict(payload["config"])
         head = UnifiedGoalHead(**cfg)
-        head.load_state_dict(payload["state_dict"])
+        # strict=False seamlessly loads older arch='pasr', lambda_kp=0.0 checkpoints that stored unused kp_* weights.
+        head.load_state_dict(payload["state_dict"], strict=False)
         head.to(device).eval()
         return head, dict(payload.get("metadata", {}))
 

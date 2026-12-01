@@ -91,6 +91,8 @@ def run_metaworld_benchmark(
     skip_bank: bool = False,
     goal_swap: bool = False,
     hide_marker: bool = False,
+    wide_settled: bool = False,
+    receding_cadence: bool = False,
     out_dir: Path,
 ) -> dict:
     """Run paired ACT/PRED candidate-bank + closed-loop 3D Sawyer Push-v3 evaluation."""
@@ -102,6 +104,16 @@ def run_metaworld_benchmark(
         puck_metrics_cm,
         smooth_chunk_normals,
     )
+    from experiments.make_metaworld_dataset import make_wide_settled_task
+
+    # Receding-horizon cadence keeps exact 384-unroll parity (6 replans x 2 iters x 32 samples)
+    # while executing 1 chunk (5 sim steps) per replan = 30 total steps (2x closed-loop feedback rate).
+    if receding_cadence:
+        replans = 6
+        step_chunks = 1
+        cem_samples = 32
+        cem_elites = 6
+        dense_weights = (0.15, 0.15, 0.15, 0.15, 0.20, 0.20)
 
     device = torch.device(model.device)
     test_data = torch.load(test_features_path, map_location="cpu", weights_only=False)
@@ -156,10 +168,14 @@ def run_metaworld_benchmark(
                 goal_idxs = idxs
                 goal_puck_xyz = native_goal_puck_xyz.copy()
 
-            # Reset environment and run standard 40-step warmup (identical across all methods).
-            obs = mp.reset_task(env, task_seed)
-            obs, _ = mp.run_expert(env, obs, 40)
-            start_snap = mp.snapshot(env)
+            # Reset environment to the exact task start state (identical across all methods).
+            if wide_settled:
+                start_snap, _, _, _ = make_wide_settled_task(env, task_seed)
+                mp.restore(env, start_snap)
+            else:
+                obs = mp.reset_task(env, task_seed)
+                obs, _ = mp.run_expert(env, obs, 40)
+                start_snap = mp.snapshot(env)
             start_obs = mp.observe(env)
             start_enc = model.encode(start_obs)
             init_err = float(puck_metrics_cm(mp.puck_pose(env)[:3], goal_puck_xyz)["error_3d_cm"])
@@ -229,22 +245,37 @@ def run_metaworld_benchmark(
                 sw = list(dense_weights) if (use_dense and dense_weights is not None) else None
                 prev_plan = None
                 best_err = float(puck_metrics_cm(mp.puck_pose(env)[:3], goal_puck_xyz)["error_3d_cm"])
+                # Track initial visual latent distance for purely visual (zero-coordinate) std annealing.
+                init_vis_feat = start_enc["visual"][0, 0].reshape(1, -1, 384).float()
+                init_latent_cost = max(float(_score_features(scorer, init_vis_feat, g_in)[0]), 1e-6)
 
                 for rep in range(replans):
                     cur_obs = mp.observe(env)
                     normals = smooth_normals_per_replan[rep] if use_smooth else raw_normals_per_replan[rep]
+                    if receding_cadence and bool(cfg_c.get("adaptive_std", True)):
+                        cur_vis_feat = model.encode(cur_obs)["visual"][0, 0].reshape(1, -1, 384).float()
+                        cur_latent_cost = float(_score_features(scorer, cur_vis_feat, g_in)[0])
+                        rep_std = float(np.clip(0.25 + 0.90 * np.sqrt(max(cur_latent_cost / init_latent_cost, 0.0)), 0.25, 1.15))
+                    else:
+                        rep_std = 1.0
+                    # Under receding_cadence, center Iteration 0 on hold_sequence (zero +y bias across 360-deg goals).
+                    use_prior_center = bool(cfg_c.get("sample_around_prior", not receding_cadence))
+
                     if planner_kind == "standard_cem":
                         _, plan, _ = metaworld_cem_plan(
                             model, cur_obs, g_in, scorer, normals, lower, upper,
                             num_elites=cem_elites, batch_size=64, step_weights=sw,
+                            init_mean=(hold_chunk if receding_cadence else None),
+                            init_std=rep_std,
                         )
                     else:
                         _, plan, _ = metaworld_trust_mpc_plan(
                             model, cur_obs, g_in, scorer, normals, lower, upper, hold_chunk,
                             previous_plan=prev_plan, num_elites=cem_elites, batch_size=64,
-                            stay_margin=float(cfg_c.get("stay_margin", 0.0)),
+                            stay_margin=float(cfg_c.get("stay_margin", 0.04 if receding_cadence else 0.0)),
                             step_weights=sw, dual_certify=True,
-                            sample_around_prior=True, step_chunks=step_chunks,
+                            init_std=rep_std,
+                            sample_around_prior=use_prior_center, step_chunks=step_chunks,
                         )
                     prev_plan = plan
                     for chunk in plan[:step_chunks]:
@@ -505,6 +536,8 @@ def main() -> None:
     parser.add_argument("--skip-bank", action="store_true")
     parser.add_argument("--goal-swap", action="store_true")
     parser.add_argument("--hide-goal-marker", action="store_true")
+    parser.add_argument("--wide-settled", action="store_true")
+    parser.add_argument("--receding-cadence", action="store_true")
     parser.add_argument("--device", default="mps")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -522,6 +555,8 @@ def main() -> None:
             skip_bank=args.skip_bank,
             goal_swap=args.goal_swap,
             hide_marker=args.hide_goal_marker,
+            wide_settled=args.wide_settled,
+            receding_cadence=args.receding_cadence,
             out_dir=args.output,
         )
         print(f"\n=== META-WORLD SUMMARY ({res['hand_mode']}) ===")

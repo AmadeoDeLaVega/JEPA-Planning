@@ -219,7 +219,7 @@ def train_head(
         spatial_w = None
 
     if lambda_kp is None:
-        lambda_kp = 0.65 if (env == "metaworld" and arch == "pasr") else (0.25 if arch == "pasr" else 0.0)
+        lambda_kp = 0.0 if arch in ("linear", "residual") else (0.65 if env == "metaworld" else 0.25)
 
     head = UnifiedGoalHead(
         feature_dim=int(feats_cpu.shape[-1]),
@@ -332,7 +332,7 @@ def main() -> None:
     parser.add_argument("--val-features", type=Path)
     parser.add_argument("--pred-rollouts", type=Path)
     parser.add_argument("--env", choices=("metaworld", "pusht"), required=True)
-    parser.add_argument("--arch", choices=("pasr", "linear"), default="pasr")
+    parser.add_argument("--arch", choices=("residual", "linear", "pasr"), default="residual")
     parser.add_argument("--loss", choices=("infonce_vicreg", "infonce", "vicreg"), default="infonce_vicreg")
     parser.add_argument("--rank", type=int, default=32)
     parser.add_argument("--num-keypoints", type=int, default=16)
