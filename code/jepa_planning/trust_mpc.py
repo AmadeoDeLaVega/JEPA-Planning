@@ -289,29 +289,42 @@ def rollout_head_costs(
     encoded_state,
     candidate_actions: np.ndarray,
     goal_features: torch.Tensor,
-    head: torch.Tensor,
+    head,
     batch_size: int = 64,
     step_weights: Sequence[float] | None = None,
 ) -> np.ndarray:
-    """Predict rollouts for candidate_actions [N, H, A] and score them under head L.
+    """Predict rollouts for candidate_actions [N, H, A] and score them under head L or UnifiedGoalHead.
 
     Supports single-photo goals ``[P, D]`` and multi-goal equivalence banks
-    ``[K, P, D]`` (collapsed once to their centroid before unrolling), as well
+    ``[K, P, D]`` (collapsed once to their prototype before unrolling), as well
     as optional dense-horizon ``step_weights`` of length ``H``.
     """
-    goal = _reduce_goal_prototype(goal_features, model.device)
-    head_device = head.to(device=model.device, dtype=torch.float32)
-    feature_dim = goal.shape[-1]
+    is_module_scorer = hasattr(head, "rollout_costs")
+    feature_dim = goal_features.shape[-1]
     horizon = candidate_actions.shape[1]
-    all_costs = []
 
+    if is_module_scorer:
+        goal_dev = goal_features.to(device=model.device, dtype=torch.float32)
+        head_device = head.to(model.device)
+    else:
+        goal_dev = _reduce_goal_prototype(goal_features, model.device)
+        head_device = head.to(device=model.device, dtype=torch.float32)
+
+    all_costs = []
     for start in range(0, len(candidate_actions), batch_size):
         chunk_batch = candidate_actions[start : start + batch_size]
         action_tensor = torch.from_numpy(chunk_batch).permute(1, 0, 2).to(model.device)
         predicted_visual = model.unroll(encoded_state, action_tensor)["visual"]
-        if step_weights is None:
+        if is_module_scorer:
+            if step_weights is None:
+                terminal_features = predicted_visual[-1].reshape(len(chunk_batch), -1, feature_dim).float()
+                cost = head_device.rollout_costs(terminal_features, goal_dev, step_weights=None)
+            else:
+                rollout_features = predicted_visual[-horizon:].reshape(horizon, len(chunk_batch), -1, feature_dim).float()
+                cost = head_device.rollout_costs(rollout_features, goal_dev, step_weights=step_weights)
+        elif step_weights is None:
             terminal_features = predicted_visual[-1].reshape(len(chunk_batch), -1, feature_dim).float()
-            cost = linear_goal_distance(terminal_features, goal, head_device)
+            cost = linear_goal_distance(terminal_features, goal_dev, head_device)
         else:
             rollout_features = (
                 predicted_visual[-horizon:]
@@ -319,7 +332,7 @@ def rollout_head_costs(
                 .float()
             )
             cost = dense_horizon_head_distance(
-                rollout_features, goal, head_device, step_weights=step_weights
+                rollout_features, goal_dev, head_device, step_weights=step_weights
             )
         all_costs.append(cost.cpu().numpy())
 

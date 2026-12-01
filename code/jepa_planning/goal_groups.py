@@ -98,8 +98,31 @@ def make_target(env, seed: int, cfg: dict):
     return mp.snapshot(env), mp.puck_pose(env)
 
 
+def make_workspace_target(env, seed: int, cfg: dict, rng: np.random.Generator):
+    """Sample a training puck target across the full tabletop, not just the final finish strip.
+
+    With 65% probability we stop the expert policy at a random intermediate step
+    along the push path (covering y in [0.60, 0.85] m); with 35% probability we
+    use the exact standard goal snapshot (warmup + goal_steps). This ensures a
+    spatial goal head sees puck positions everywhere trajectories actually travel.
+    """
+    from jepa_planning import metaworld_push as mp
+
+    obs = mp.reset_task(env, seed)
+    if rng.random() < 0.35:
+        obs, _ = mp.run_expert(env, obs, cfg["warmup_steps"])
+        mp.run_expert(env, obs, cfg["goal_steps"])
+    else:
+        # Stop anywhere from initial placement through full push completion.
+        max_steps = int(cfg["warmup_steps"] + cfg["goal_steps"])
+        stop_step = int(rng.integers(0, max_steps + 1))
+        if stop_step > 0:
+            mp.run_expert(env, obs, stop_step)
+    return mp.snapshot(env), mp.puck_pose(env)
+
+
 def render_group(env, goal_snap: dict, goal_pose: np.ndarray, bank_xy: np.ndarray, order: np.ndarray,
-                 needed: int, cfg: dict) -> tuple[list[dict], Counter]:
+                 needed: int, cfg: dict, *, direct_mocap: bool = False) -> tuple[list[dict], Counter]:
     """Up to `needed` accepted photos of one target, trying bank hands in `order`."""
     from jepa_planning import metaworld_push as mp
 
@@ -112,9 +135,13 @@ def render_group(env, goal_snap: dict, goal_pose: np.ndarray, bank_xy: np.ndarra
             rejected["near_puck"] += 1  # skip the simulation; the bank point itself is too close
             continue
         mp.restore(env, goal_snap)  # every photo starts from the same goal state
-        # Move the hand to the absolute bank position (xy only; height unchanged).
-        offset = np.array([*(target_xy - mp.hand_pos(env)[:2]), 0.0])
-        mp.move_hand_keep_puck(env, offset)
+        if direct_mocap:
+            # Set absolute mocap coordinates directly to avoid kinematic saturation lag.
+            mp.move_hand_to_xy_keep_puck(env, target_xy)
+        else:
+            # Legacy relative offset path preserved for backwards compatibility.
+            offset = np.array([*(target_xy - mp.hand_pos(env)[:2]), 0.0])
+            mp.move_hand_keep_puck(env, offset)
         hand = mp.hand_pos(env)
         # Reject photos where moving the hand disturbed the puck or the goal is not met.
         if not np.array_equal(mp.puck_pose(env), goal_pose):

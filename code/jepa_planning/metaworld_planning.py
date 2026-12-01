@@ -195,18 +195,42 @@ def _validate_box(lower: np.ndarray, upper: np.ndarray, action_dim: int) -> tupl
     return lo, hi
 
 
+def smooth_chunk_normals(
+    normals: np.ndarray,
+    controls_per_chunk: int = 5,
+    chunk_corr: float = 0.85,
+) -> np.ndarray:
+    """Make Gaussian action proposals temporally coherent within each 5-step chunk.
+
+    In Meta-World, each world-model chunk packs 5 simulator steps x 4 controls = 20 dims.
+    Sampling 20 independent white-noise numbers frequently flips ``dz`` upward or opens
+    the gripper mid-chunk, dropping the 4 cm puck. Blending a shared chunk-level direction
+    with a small per-step perturbation keeps unit marginal variance while eliminating
+    high-frequency gripper chatter.
+    """
+    arr = np.asarray(normals, dtype=np.float32)
+    action_dim = arr.shape[-1]
+    step_dim = action_dim // int(controls_per_chunk)
+    reshaped = arr.reshape(*arr.shape[:-1], int(controls_per_chunk), step_dim)
+    # Use the first step's draw as the chunk direction, mixed with per-step variation.
+    chunk_dir = reshaped[..., :1, :]
+    rho = float(np.clip(chunk_corr, 0.0, 1.0))
+    blended = rho * chunk_dir + float(np.sqrt(max(1.0 - rho * rho, 0.0))) * reshaped
+    return blended.reshape(arr.shape).astype(np.float32)
+
+
 @torch.inference_mode()
 def rollout_metaworld_costs(
     model,
     encoded_state,
     candidate_actions: np.ndarray,
     goal_features: torch.Tensor,
-    head: torch.Tensor,
+    head,
     batch_size: int = 32,
     step_weights: Sequence[float] | None = None,
     spatial_weights: torch.Tensor | None = None,
 ) -> np.ndarray:
-    """Predict rollouts for ``[N, H, A]`` actions and score under head ``L``.
+    """Predict rollouts for ``[N, H, A]`` actions and score under a linear head or UnifiedGoalHead.
 
     Supports single goals ``[P, D]``, multi-goal banks ``[K, P, D]``, optional
     nonnegative horizon ``step_weights`` of length ``H``, and optional simplex
@@ -219,12 +243,15 @@ def rollout_metaworld_costs(
 
     device = torch.device(model.device)
     goal = goal_features.to(device=device, dtype=torch.float32)
-    head_device = head.to(device=device, dtype=torch.float32)
     feature_dim = goal.shape[-1]
     horizon = candidate_actions.shape[1]
 
+    # Fast path when ``head`` is a UnifiedGoalHead (or any module exposing .rollout_costs).
+    is_module_scorer = hasattr(head, "rollout_costs")
+    head_device = head.to(device) if is_module_scorer else head.to(device=device, dtype=torch.float32)
+
     patch_scale: torch.Tensor | None = None
-    if spatial_weights is not None:
+    if not is_module_scorer and spatial_weights is not None:
         if goal.ndim not in (2, 3):
             raise ValueError("goal_features must have shape [P, D] or [K, P, D]")
         num_patches = goal.shape[-2]
@@ -241,7 +268,14 @@ def rollout_metaworld_costs(
         chunk_batch = np.ascontiguousarray(candidate_actions[start : start + batch_size], dtype=np.float32)
         action_tensor = torch.from_numpy(chunk_batch).permute(1, 0, 2).to(device)
         predicted_visual = model.unroll(encoded_state, action_tensor)["visual"]
-        if step_weights is None:
+        if is_module_scorer:
+            if step_weights is None:
+                terminal_features = predicted_visual[-1].reshape(len(chunk_batch), -1, feature_dim).float()
+                cost = head_device.rollout_costs(terminal_features, goal, step_weights=None)
+            else:
+                rollout_features = predicted_visual[-horizon:].reshape(horizon, len(chunk_batch), -1, feature_dim).float()
+                cost = head_device.rollout_costs(rollout_features, goal, step_weights=step_weights)
+        elif step_weights is None:
             terminal_features = predicted_visual[-1].reshape(len(chunk_batch), -1, feature_dim).float()
             if patch_scale is not None:
                 terminal_features = terminal_features * patch_scale[None, :, None]

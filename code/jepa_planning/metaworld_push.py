@@ -96,6 +96,38 @@ def move_hand_keep_puck(env, offset: np.ndarray, steps: int = 50) -> None:
     u.set_state(qpos, qvel)
 
 
+def move_hand_to_xy_keep_puck(
+    env,
+    target_xy: np.ndarray,
+    z: float | None = None,
+    steps: int = 50,
+) -> None:
+    """Move the Sawyer mocap target directly to ``(target_xy[0], target_xy[1], z)`` without moving the puck.
+
+    Unlike ``move_hand_keep_puck``, which adds a relative offset onto the current
+    ``mocap_pos`` (and inherits any ~9 cm kinematic saturation lag accumulated during
+    expert pushing), setting the absolute mocap coordinate lets the gripper reliably
+    reach the full tabletop workspace ``y in [0.58, 0.86] m``.
+    """
+    u = env.unwrapped
+    puck = puck_pose(env)
+    # Keep the gripper slightly above the table so it never jams into the surface.
+    target_z = float(hand_pos(env)[2]) if z is None else float(z)
+    target_z = float(np.clip(target_z, 0.04, 0.25))
+    target = np.array([float(target_xy[0]), float(target_xy[1]), target_z], dtype=np.float64)
+
+    for _ in range(steps):
+        u.data.mocap_pos[0] = target
+        u.data.mocap_quat[0] = [1, 0, 1, 0]
+        u.do_simulation([-1, 1], u.frame_skip)
+
+    # Restore exact puck pose and zero its velocity so only the robot arm moved.
+    qpos, qvel = u.data.qpos.copy(), u.data.qvel.copy()
+    qpos[PUCK_QPOS] = puck
+    qvel[9:15] = 0
+    u.set_state(qpos, qvel)
+
+
 def observe(env) -> dict[str, torch.Tensor]:
     """World-model input: visual [1, 1, 3, 224, 224] uint8 and proprio [1, 1, 4] (obs[:4])."""
     frame = env.render().copy()

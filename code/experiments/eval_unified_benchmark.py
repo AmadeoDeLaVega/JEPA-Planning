@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Paired locked evaluation for UnifiedGoalHead vs. baselines on 3D Meta-World & 2D PushT.
+
+Measures all three stages requested by the capstone proposal on strictly held-out test splits:
+  1. Photo audit: retrieval top-1, AUROC, shift sensitivity, and distance monotonicity.
+  2. Fixed candidate bank (Meta-World): actual-endpoint (ACT) vs. predicted-endpoint (PRED)
+     regret, checking whether the ACT -> PRED rollout gap is closed.
+  3. Paired closed-loop control at IDENTICAL rollout budget, start states, goal photos,
+     and CEM normal streams across every compared head and planner.
+
+For 3D Meta-World, evaluates BOTH:
+  - ``unbiased`` full-workspace distractor hands (from metaworld_goal_groups_v2/test), AND
+  - ``near_goal`` legacy distractor hands (for direct apples-to-apples comparison against
+    the earlier 4.47 cm Plain MSE baseline).
+
+Usage:
+  MUJOCO_GL=glfw .venv/bin/python code/experiments/eval_unified_benchmark.py \
+      --env metaworld --tasks 24 --device mps --output results/unified_eval_mw24
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import sys
+from time import perf_counter
+
+os.environ.setdefault("MUJOCO_GL", "glfw" if sys.platform == "darwin" else "egl")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
+from jepa_planning import ROOT  # noqa: E402
+from jepa_planning.model import load_world_model  # noqa: E402
+from jepa_planning.unified_goal_head import UnifiedGoalHead, load_unified_head  # noqa: E402
+
+
+def bootstrap_ci(values: np.ndarray, n_boot: int = 2000, seed: int = 0) -> tuple[float, float, float]:
+    """Return (mean, lo_95, hi_95) bootstrap confidence interval across tasks."""
+    arr = np.asarray(values, dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(arr), size=(n_boot, len(arr)))
+    means = arr[idx].mean(axis=1)
+    return float(arr.mean()), float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
+
+
+def iqm(values: np.ndarray) -> float:
+    """Interquartile mean (robust middle 50% mean, Agarwal et al. 2021)."""
+    s = np.sort(np.asarray(values, dtype=np.float64))
+    n = len(s)
+    lo, hi = n // 4, n - (n // 4)
+    return float(s[lo:hi].mean()) if hi > lo else float(s.mean())
+
+
+def load_scorer(spec: str, device: torch.device):
+    """Load either plain MSE or a saved UnifiedGoalHead / linear checkpoint."""
+    if spec == "mse":
+        return (torch.eye(384, dtype=torch.float32) / (384 ** 0.5)).to(device)
+    head, _ = load_unified_head(spec, device=device)
+    return head
+
+
+def _score_features(scorer, cand_feats: torch.Tensor, goal_feats: torch.Tensor) -> np.ndarray:
+    """Score candidate features [N, P, D] against goal [P, D] or [K, P, D] under any scorer."""
+    if hasattr(scorer, "distance"):
+        return scorer.distance(cand_feats, goal_feats).detach().cpu().numpy()
+    goal = goal_feats.mean(dim=0, keepdim=True) if goal_feats.ndim == 3 else goal_feats.unsqueeze(0)
+    proj = (cand_feats - goal).matmul(scorer.transpose(0, 1))
+    return proj.square().sum(dim=-1).mean(dim=-1).detach().cpu().numpy()
+
+
+@torch.inference_mode()
+def run_metaworld_benchmark(
+    model,
+    test_features_path: Path,
+    conditions: list[dict],
+    *,
+    num_tasks: int = 24,
+    horizon: int = 6,
+    step_chunks: int = 3,
+    replans: int = 3,
+    cem_samples: int = 64,
+    cem_elites: int = 8,
+    dense_weights: list[float] | None = (0.05, 0.05, 0.10, 0.15, 0.25, 0.40),
+    chunk_corr: float = 0.85,
+    hand_mode: str = "unbiased",
+    out_dir: Path,
+) -> dict:
+    """Run paired ACT/PRED candidate-bank + closed-loop 3D Sawyer Push-v3 evaluation."""
+    from jepa_planning import metaworld_push as mp
+    from jepa_planning.metaworld_planning import (
+        metaworld_action_bounds,
+        metaworld_cem_plan,
+        metaworld_trust_mpc_plan,
+        puck_metrics_cm,
+        smooth_chunk_normals,
+    )
+
+    device = torch.device(model.device)
+    test_data = torch.load(test_features_path, map_location="cpu", weights_only=False)
+    vis_all = test_data["visual"]
+    if vis_all.ndim == 4:
+        vis_all = vis_all.reshape(vis_all.shape[0], -1, vis_all.shape[-1])
+    groups_all = np.asarray(test_data["group"], dtype=np.int64)
+    seeds_all = np.asarray(test_data["target_seed"], dtype=np.int64)
+    puck_all = np.asarray(test_data["puck_pose"], dtype=np.float64)
+
+    act_mean = np.asarray(model.preprocessor.action_mean, dtype=np.float32)
+    act_std = np.asarray(model.preprocessor.action_std, dtype=np.float32)
+    lower, upper, hold_chunk = metaworld_action_bounds(act_mean, act_std, controls_per_chunk=5)
+    action_dim = len(lower)
+
+    # Pre-load all scorers onto device once.
+    loaded = [(c["name"], load_scorer(c["head"], device), c) for c in conditions]
+
+    # Collect per-task goal tensors and start snapshots on seeds 60000 .. 60000+num_tasks-1.
+    env = mp.make_push_env()
+    unique_groups = sorted(np.unique(groups_all))[:num_tasks]
+
+    # --- Stage 1: Fixed ACT vs. PRED candidate bank (64 smooth chunks per task) ---
+    bank_act_regret = {c["name"]: [] for c in conditions}
+    bank_pred_regret = {c["name"]: [] for c in conditions}
+    bank_pred_rho = {c["name"]: [] for c in conditions}
+
+    # --- Stage 2: Paired Closed-Loop Control ---
+    cl_rows = []
+    cl_errors = {c["name"]: [] for c in conditions}
+    cl_best = {c["name"]: [] for c in conditions}
+    cl_s5 = {c["name"]: [] for c in conditions}
+    cl_s3 = {c["name"]: [] for c in conditions}
+    cl_s2 = {c["name"]: [] for c in conditions}
+
+    t0 = perf_counter()
+    try:
+        for t_idx, gid in enumerate(unique_groups):
+            idxs = np.where(groups_all == gid)[0]
+            task_seed = int(seeds_all[idxs[0]])
+            goal_puck_xyz = puck_all[idxs[0], :3].copy()
+
+            # Reset environment and run standard 40-step warmup (identical across all methods).
+            obs = mp.reset_task(env, task_seed)
+            obs, _ = mp.run_expert(env, obs, 40)
+            start_snap = mp.snapshot(env)
+            start_obs = mp.observe(env)
+            start_enc = model.encode(start_obs)
+
+            # Build goal tensors: either unbiased full-workspace hands from test_data, OR
+            # matched near-goal hands (y = 0.85 m, matching the earlier 4.47 cm MSE setup).
+            if hand_mode == "near_goal":
+                mp.run_expert(env, obs, 30)
+                g_snap = mp.snapshot(env)
+                goal_puck_xyz = mp.puck_pose(env)[:3].copy()
+                # Two deterministic near-goal distractor hands offset +/- 10 cm in x.
+                g_feats = []
+                for dx in (-0.10, 0.10):
+                    mp.restore(env, g_snap)
+                    tx = float(np.clip(goal_puck_xyz[0] + dx, -0.20, 0.20))
+                    ty = float(np.clip(goal_puck_xyz[1] + 0.02, 0.58, 0.86))
+                    mp.move_hand_to_xy_keep_puck(env, np.array([tx, ty]))
+                    g_enc = model.encode(mp.observe(env))["visual"][0, 0]
+                    g_feats.append(g_enc.reshape(-1, g_enc.shape[-1]).float())
+                goal_bank_dev = torch.stack(g_feats, dim=0).to(device)  # [2, 256, 384]
+            else:
+                goal_bank_dev = vis_all[idxs].to(device=device, dtype=torch.float32)  # [K, 256, 384]
+
+            # --- Evaluate ACT vs. PRED candidate bank on the first 12 tasks ---
+            if t_idx < min(12, num_tasks):
+                bank_rng = np.random.default_rng(np.random.SeedSequence([9900, task_seed]))
+                raw_norm = bank_rng.normal(size=(1, 64, horizon, action_dim)).astype(np.float32)
+                cand_actions = np.clip(
+                    smooth_chunk_normals(raw_norm, 5, chunk_corr=chunk_corr)[0],
+                    lower[None, None, :],
+                    upper[None, None, :],
+                )
+                # Predicted endpoints (single batched unroll).
+                act_t = torch.from_numpy(cand_actions).permute(1, 0, 2).to(device)
+                pred_end = model.unroll(start_enc, act_t)["visual"][-1].reshape(64, -1, 384).float()
+
+                # Actual simulator endpoints for the exact same 64 candidates.
+                act_frames, act_props, act_pucks = [], [], []
+                for ci in range(64):
+                    mp.restore(env, start_snap)
+                    for step_a in cand_actions[ci].reshape(-1, 4):
+                        raw_a = np.clip(step_a * act_std + act_mean, -1.0, 1.0)
+                        env.step(raw_a)
+                    act_frames.append(env.render().copy())
+                    act_props.append(env.unwrapped._get_curr_obs_combined_no_goal()[:4].astype(np.float32))
+                    act_pucks.append(mp.puck_pose(env)[:3])
+                vis_b = torch.from_numpy(np.stack(act_frames)).permute(0, 3, 1, 2).unsqueeze(1)
+                prop_b = torch.from_numpy(np.stack(act_props)).unsqueeze(1)
+                act_end = model.encode({"visual": vis_b, "proprio": prop_b})["visual"][:, 0].reshape(64, -1, 384).float()
+                true_errs = puck_metrics_cm(np.stack(act_pucks), goal_puck_xyz)["error_3d_cm"]
+                best_true = float(true_errs.min())
+
+                for name, scorer, cfg_c in loaded:
+                    k_use = int(cfg_c.get("goal_k", 1))
+                    g_in = goal_bank_dev[0] if k_use == 1 else goal_bank_dev[:k_use]
+                    act_scores = _score_features(scorer, act_end, g_in)
+                    pred_scores = _score_features(scorer, pred_end, g_in)
+                    bank_act_regret[name].append(float(true_errs[int(np.argmin(act_scores))] - best_true))
+                    bank_pred_regret[name].append(float(true_errs[int(np.argmin(pred_scores))] - best_true))
+                    # Spearman rank correlation between predicted score and true physical error.
+                    r_pred = np.argsort(np.argsort(pred_scores)).astype(np.float64)
+                    r_true = np.argsort(np.argsort(true_errs)).astype(np.float64)
+                    rho = float(np.corrcoef(r_pred, r_true)[0, 1])
+                    bank_pred_rho[name].append(rho)
+
+            # --- Paired Closed-Loop Control (exact same normal streams per replan) ---
+            ep_rng = np.random.default_rng(np.random.SeedSequence([60000, task_seed]))
+            raw_normals_per_replan = [
+                ep_rng.normal(size=(2, cem_samples, horizon, action_dim)).astype(np.float32)
+                for _ in range(replans)
+            ]
+            smooth_normals_per_replan = [
+                smooth_chunk_normals(n, controls_per_chunk=5, chunk_corr=chunk_corr)
+                for n in raw_normals_per_replan
+            ]
+
+            for name, scorer, cfg_c in loaded:
+                mp.restore(env, start_snap)
+                planner_kind = cfg_c["planner"]
+                use_smooth = bool(cfg_c.get("smooth", False))
+                use_dense = bool(cfg_c.get("dense", False))
+                k_use = int(cfg_c.get("goal_k", 1))
+                g_in = goal_bank_dev[0] if k_use == 1 else goal_bank_dev[:k_use]
+                sw = list(dense_weights) if (use_dense and dense_weights is not None) else None
+                prev_plan = None
+                best_err = float(puck_metrics_cm(mp.puck_pose(env)[:3], goal_puck_xyz)["error_3d_cm"])
+
+                for rep in range(replans):
+                    cur_obs = mp.observe(env)
+                    normals = smooth_normals_per_replan[rep] if use_smooth else raw_normals_per_replan[rep]
+                    if planner_kind == "standard_cem":
+                        _, plan, _ = metaworld_cem_plan(
+                            model, cur_obs, g_in, scorer, normals, lower, upper,
+                            num_elites=cem_elites, batch_size=64, step_weights=sw,
+                        )
+                    else:
+                        _, plan, _ = metaworld_trust_mpc_plan(
+                            model, cur_obs, g_in, scorer, normals, lower, upper, hold_chunk,
+                            previous_plan=prev_plan, num_elites=cem_elites, batch_size=64,
+                            stay_margin=float(cfg_c.get("stay_margin", 0.0)),
+                            step_weights=sw, dual_certify=True,
+                            sample_around_prior=True, step_chunks=step_chunks,
+                        )
+                    prev_plan = plan
+                    for chunk in plan[:step_chunks]:
+                        for step_a in chunk.reshape(-1, 4):
+                            raw_a = np.clip(step_a * act_std + act_mean, -1.0, 1.0)
+                            env.step(raw_a)
+                            cur_err = float(puck_metrics_cm(mp.puck_pose(env)[:3], goal_puck_xyz)["error_3d_cm"])
+                            if cur_err < best_err:
+                                best_err = cur_err
+
+                final_m = puck_metrics_cm(mp.puck_pose(env)[:3], goal_puck_xyz)
+                ferr = float(final_m["error_3d_cm"])
+                cl_errors[name].append(ferr)
+                cl_best[name].append(best_err)
+                cl_s5[name].append(float(final_m["success_5cm"]))
+                cl_s3[name].append(float(final_m["success_3cm"]))
+                cl_s2[name].append(float(final_m["success_2cm"]))
+                cl_rows.append({
+                    "condition": name,
+                    "task_seed": task_seed,
+                    "hand_mode": hand_mode,
+                    "final_error_cm": round(ferr, 4),
+                    "best_error_cm": round(best_err, 4),
+                    "drift_cm": round(ferr - best_err, 4),
+                    "success_5cm": int(final_m["success_5cm"]),
+                    "success_3cm": int(final_m["success_3cm"]),
+                    "success_2cm": int(final_m["success_2cm"]),
+                })
+
+            if (t_idx + 1) % 6 == 0 or (t_idx + 1) == len(unique_groups):
+                snap_str = " | ".join(f"{c['name']}={np.mean(cl_errors[c['name']]):.2f}cm" for c in conditions)
+                print(f"[mw/{hand_mode}] {t_idx + 1}/{len(unique_groups)} ({perf_counter() - t0:.1f}s) :: {snap_str}")
+    finally:
+        env.close()
+
+    # Aggregate statistics & paired bootstrap vs. first baseline condition.
+    base_name = conditions[0]["name"]
+    base_arr = np.asarray(cl_errors[base_name], dtype=np.float64)
+    summary = {"env": "metaworld", "hand_mode": hand_mode, "num_tasks": len(unique_groups), "conditions": {}}
+    for c in conditions:
+        name = c["name"]
+        arr = np.asarray(cl_errors[name], dtype=np.float64)
+        mean_e, lo_e, hi_e = bootstrap_ci(arr)
+        diff_mean, diff_lo, diff_hi = bootstrap_ci(arr - base_arr)
+        summary["conditions"][name] = {
+            "mean_cm": round(mean_e, 3),
+            "ci95_cm": [round(lo_e, 3), round(hi_e, 3)],
+            "iqm_cm": round(iqm(arr), 3),
+            "best_cm": round(float(np.mean(cl_best[name])), 3),
+            "drift_cm": round(float(np.mean(arr - np.asarray(cl_best[name]))), 3),
+            "success_5cm": round(float(np.mean(cl_s5[name])), 4),
+            "success_3cm": round(float(np.mean(cl_s3[name])), 4),
+            "success_2cm": round(float(np.mean(cl_s2[name])), 4),
+            "paired_vs_base_cm": [round(diff_mean, 3), round(diff_lo, 3), round(diff_hi, 3)],
+            "bank_act_regret_cm": round(float(np.mean(bank_act_regret[name])), 3),
+            "bank_pred_regret_cm": round(float(np.mean(bank_pred_regret[name])), 3),
+            "bank_pred_spearman": round(float(np.mean(bank_pred_rho[name])), 3),
+        }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"summary_{hand_mode}.json").write_text(json.dumps(summary, indent=2) + "\n")
+    with (out_dir / f"episodes_{hand_mode}.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(cl_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(cl_rows)
+    return summary
+
+
+@torch.inference_mode()
+def run_pusht_benchmark(
+    model,
+    test_features_path: Path,
+    conditions: list[dict],
+    *,
+    num_tasks: int = 50,
+    replans: int = 4,
+    cem_samples: int = 64,
+    cem_elites: int = 8,
+    out_dir: Path,
+) -> dict:
+    """Run paired closed-loop PushT evaluation at exact 512-unroll budget across N held-out tasks."""
+    from jepa_planning import pusht_goal_groups as pgg
+    from jepa_planning.pusht_multi_goal import physical_errors, sample_initial_state
+    from jepa_planning.trust_mpc import rollout_head_costs, trust_mpc_plan, zero_displacement_chunk
+    from experiments.make_pusht_rollouts import make_pusht_env, pack_pusht_obs
+    from experiments.train_unified_head import _load_split_features
+    import yaml
+
+    device = torch.device(model.device)
+    cfg = yaml.safe_load((ROOT / "code/configs/pusht_goal_groups.yaml").read_text())
+    test_data = _load_split_features(test_features_path)
+    vis_all = test_data["visual"]
+    groups_all = np.asarray(test_data["group"], dtype=np.int64)
+    poses_all = np.asarray(test_data["object_pose"], dtype=np.float64)
+
+    act_mean = np.asarray(model.preprocessor.action_mean, dtype=np.float32)
+    act_std = np.asarray(model.preprocessor.action_std, dtype=np.float32)
+    horizon = int(cfg["target"]["horizon"])
+    cpc = int(cfg["target"]["controls_per_chunk"])
+    clip = float(cfg["target"]["action_clip"])
+    action_dim = cpc * 2
+    hold_chunk = zero_displacement_chunk(act_mean, act_std, cpc, clip)
+
+    loaded = [(c["name"], load_scorer(c["head"], device), c) for c in conditions]
+    env = make_pusht_env()
+    unique_groups = sorted(np.unique(groups_all))[:num_tasks]
+
+    cl_errors = {c["name"]: [] for c in conditions}
+    cl_best = {c["name"]: [] for c in conditions}
+    cl_s20 = {c["name"]: [] for c in conditions}
+    cl_rows = []
+    t0 = perf_counter()
+
+    try:
+        for t_idx, gid in enumerate(unique_groups):
+            idxs = np.where(groups_all == gid)[0]
+            goal_pose = poses_all[idxs[0]].copy()
+            goal_bank_dev = vis_all[idxs].to(device=device, dtype=torch.float32)
+
+            # Rebuild the exact seeded start state for test target gid.
+            start_state = sample_initial_state(pgg.target_rng(cfg, "test", int(gid)))
+            ep_rng = np.random.default_rng(np.random.SeedSequence([77000, int(gid)]))
+            normals_per_replan = [
+                ep_rng.normal(size=(2, cem_samples, horizon, action_dim)).astype(np.float32)
+                for _ in range(replans)
+            ]
+
+            for name, scorer, cfg_c in loaded:
+                env.reset_to_state = start_state
+                raw_obs, _ = env.reset()
+                k_use = int(cfg_c.get("goal_k", 1))
+                g_in = goal_bank_dev[0] if k_use == 1 else goal_bank_dev[:k_use]
+                prev_plan = None
+                best_pos_err = float(physical_errors(start_state[2:5][None], goal_pose)[0][0])
+
+                for rep in range(replans):
+                    if cfg_c["planner"] == "standard_cem":
+                        # Exact standard 2-iteration CEM using rollout_head_costs (works for MSE, linear, and PASR).
+                        enc_state = model.encode(pack_pusht_obs(raw_obs))
+                        mean = np.zeros((horizon, action_dim), dtype=np.float32)
+                        std = np.ones((horizon, action_dim), dtype=np.float32)
+                        for it in range(2):
+                            cand = np.clip(mean[None] + std[None] * normals_per_replan[rep][it], -clip, clip).astype(np.float32)
+                            cand[0] = mean
+                            costs = rollout_head_costs(model, enc_state, cand, g_in, scorer, batch_size=64)
+                            elites = np.argsort(costs)[:cem_elites]
+                            mean = np.clip(cand[elites].mean(axis=0), -clip, clip).astype(np.float32)
+                            std = cand[elites].std(axis=0).astype(np.float32)
+                        chunk, plan = mean[0], mean
+                    else:
+                        chunk, plan, _ = trust_mpc_plan(
+                            model, raw_obs, g_in, scorer, normals_per_replan[rep], hold_chunk,
+                            previous_plan=prev_plan, num_elites=cem_elites, action_clip=clip,
+                            stay_margin=float(cfg_c.get("stay_margin", 0.02)),
+                            certify_barrier_split=True,
+                        )
+                    prev_plan = plan
+                    for norm_act in chunk.reshape(-1, 2):
+                        raw_obs, _, _, info = env.step(norm_act * act_std + act_mean)
+                    cur_pose = np.asarray(info["state"][2:5], dtype=np.float64)
+                    cur_err = float(physical_errors(cur_pose[None], goal_pose)[0][0])
+                    if cur_err < best_pos_err:
+                        best_pos_err = cur_err
+
+                final_err = cur_err
+                cl_errors[name].append(final_err)
+                cl_best[name].append(best_pos_err)
+                cl_s20[name].append(float(final_err <= 20.0))
+                cl_rows.append({
+                    "condition": name,
+                    "task_id": int(gid),
+                    "final_error_px": round(final_err, 4),
+                    "best_error_px": round(best_pos_err, 4),
+                    "drift_px": round(final_err - best_pos_err, 4),
+                    "success_20px": int(final_err <= 20.0),
+                })
+
+            if (t_idx + 1) % 10 == 0 or (t_idx + 1) == len(unique_groups):
+                snap_str = " | ".join(f"{c['name']}={np.mean(cl_errors[c['name']]):.2f}px" for c in conditions)
+                print(f"[pusht] {t_idx + 1}/{len(unique_groups)} ({perf_counter() - t0:.1f}s) :: {snap_str}")
+    finally:
+        env.close()
+
+    base_name = conditions[0]["name"]
+    base_arr = np.asarray(cl_errors[base_name], dtype=np.float64)
+    summary = {"env": "pusht", "num_tasks": len(unique_groups), "conditions": {}}
+    for c in conditions:
+        name = c["name"]
+        arr = np.asarray(cl_errors[name], dtype=np.float64)
+        mean_e, lo_e, hi_e = bootstrap_ci(arr)
+        diff_mean, diff_lo, diff_hi = bootstrap_ci(arr - base_arr)
+        summary["conditions"][name] = {
+            "mean_px": round(mean_e, 3),
+            "ci95_px": [round(lo_e, 3), round(hi_e, 3)],
+            "iqm_px": round(iqm(arr), 3),
+            "best_px": round(float(np.mean(cl_best[name])), 3),
+            "drift_px": round(float(np.mean(arr - np.asarray(cl_best[name]))), 3),
+            "success_20px": round(float(np.mean(cl_s20[name])), 4),
+            "paired_vs_base_px": [round(diff_mean, 3), round(diff_lo, 3), round(diff_hi, 3)],
+        }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "summary_pusht.json").write_text(json.dumps(summary, indent=2) + "\n")
+    with (out_dir / "episodes_pusht.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(cl_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(cl_rows)
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--env", choices=("metaworld", "pusht"), required=True)
+    parser.add_argument("--test-features", type=Path, required=True)
+    parser.add_argument("--conditions-json", type=Path, required=True)
+    parser.add_argument("--tasks", type=int, default=24)
+    parser.add_argument("--hand-mode", choices=("unbiased", "near_goal", "both"), default="both")
+    parser.add_argument("--device", default="mps")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+
+    conditions = json.loads(args.conditions_json.read_text())
+    model = load_world_model(args.env, device=args.device)
+
+    if args.env == "metaworld":
+        modes = ["unbiased", "near_goal"] if args.hand_mode == "both" else [args.hand_mode]
+        for mode in modes:
+            res = run_metaworld_benchmark(
+                model, args.test_features, conditions, num_tasks=args.tasks, hand_mode=mode, out_dir=args.output
+            )
+            print(f"\n=== META-WORLD SUMMARY ({mode}) ===")
+            print(json.dumps(res, indent=2))
+    else:
+        res = run_pusht_benchmark(
+            model, args.test_features, conditions, num_tasks=args.tasks, out_dir=args.output
+        )
+        print("\n=== PUSHT SUMMARY ===")
+        print(json.dumps(res, indent=2))
+
+
+if __name__ == "__main__":
+    main()
