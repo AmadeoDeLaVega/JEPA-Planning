@@ -142,18 +142,23 @@ def evaluate_photo_audit(head: UnifiedGoalHead, val_data: dict, device: torch.de
         ref_embs = embs[ref_indices]
         shift_dists = (s_embs - ref_embs).square().sum(dim=-1).cpu().numpy()
 
-        for amt in sorted(np.unique(s_amounts)):
-            mask = np.isclose(s_amounts, amt)
-            ratio = float(np.median(shift_dists[mask]) / max(within_med, 1e-8))
-            key = f"sens_{int(round(float(amt)))}"
+        s_kinds = [str(k) for k in val_data.get("sensitivity_kind", ["shift"] * len(s_amounts))]
+        # Report each (kind, amount) separately so PushT pixel shifts and angle rotations never mix.
+        unique_pairs = sorted(set(zip(s_kinds, [round(float(a), 4) for a in s_amounts])))
+        shift_medians = []
+        for kind_val, amt in unique_pairs:
+            mask = np.array([(k == kind_val) and np.isclose(a, amt) for k, a in zip(s_kinds, s_amounts)])
+            med_d = float(np.median(shift_dists[mask]))
+            ratio = med_d / max(within_med, 1e-8)
+            short_kind = "rot" if "rot" in kind_val.lower() else "shift"
+            key = f"sens_{short_kind}_{int(round(amt))}"
             metrics[key] = round(ratio, 3)
+            if short_kind == "shift":
+                shift_medians.append((amt, med_d))
 
-        # Monotonicity check across shift amounts: ratio(largest_shift / smallest_shift).
-        unique_amts = sorted(np.unique(s_amounts))
-        if len(unique_amts) >= 2:
-            d_small = float(np.median(shift_dists[np.isclose(s_amounts, unique_amts[0])]))
-            d_large = float(np.median(shift_dists[np.isclose(s_amounts, unique_amts[-1])]))
-            metrics["shift_growth_ratio"] = round(d_large / max(d_small, 1e-8), 3)
+        if len(shift_medians) >= 2:
+            shift_medians.sort()
+            metrics["shift_growth_ratio"] = round(shift_medians[-1][1] / max(shift_medians[0][1], 1e-8), 3)
 
     return metrics
 
@@ -264,11 +269,13 @@ def train_head(
         # directly to a clean relocated-hand photo g_clean1/g_clean2 (views 2 or 3).
         if n_roll > 0:
             r_idx = torch.from_numpy(rng.choice(rollout_views_dev.shape[0], size=n_roll, replace=False)).to(device)
+            # If shuffle_labels control is active, break rollout pairing too so no real signal leaks.
+            t_idx = torch.from_numpy(rng.choice(rollout_views_dev.shape[0], size=n_roll, replace=False)).to(device) if shuffle_labels else r_idx
             # 75% z_pred -> g_clean, 25% z_act -> g_clean so both predicted and real contact states align.
             src_view = torch.where(torch.rand(n_roll, device=device) < 0.75, 0, 1)
             tgt_view = torch.where(torch.rand(n_roll, device=device) < 0.50, 2, 3)
             va_roll = rollout_views_dev[r_idx, src_view].float()
-            vb_roll = rollout_views_dev[r_idx, tgt_view].float()
+            vb_roll = rollout_views_dev[t_idx, tgt_view].float()
             va = torch.cat([va, va_roll], dim=0)
             vb = torch.cat([vb, vb_roll], dim=0)
 

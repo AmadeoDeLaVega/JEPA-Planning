@@ -212,10 +212,12 @@ def smooth_chunk_normals(
     action_dim = arr.shape[-1]
     step_dim = action_dim // int(controls_per_chunk)
     reshaped = arr.reshape(*arr.shape[:-1], int(controls_per_chunk), step_dim)
-    # Use the first step's draw as the chunk direction, mixed with per-step variation.
+    # Use the first step's draw as the chunk direction, mixed with independent draws on steps 1..T-1
+    # so EVERY step (including step 0!) preserves exact unit marginal variance = 1.0.
     chunk_dir = reshaped[..., :1, :]
     rho = float(np.clip(chunk_corr, 0.0, 1.0))
     blended = rho * chunk_dir + float(np.sqrt(max(1.0 - rho * rho, 0.0))) * reshaped
+    blended[..., 0, :] = reshaped[..., 0, :]
     return blended.reshape(arr.shape).astype(np.float32)
 
 

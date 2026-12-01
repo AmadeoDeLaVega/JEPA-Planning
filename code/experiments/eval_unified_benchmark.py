@@ -88,6 +88,9 @@ def run_metaworld_benchmark(
     dense_weights: list[float] | None = (0.05, 0.05, 0.10, 0.15, 0.25, 0.40),
     chunk_corr: float = 0.85,
     hand_mode: str = "unbiased",
+    skip_bank: bool = False,
+    goal_swap: bool = False,
+    hide_marker: bool = False,
     out_dir: Path,
 ) -> dict:
     """Run paired ACT/PRED candidate-bank + closed-loop 3D Sawyer Push-v3 evaluation."""
@@ -119,6 +122,8 @@ def run_metaworld_benchmark(
 
     # Collect per-task goal tensors and start snapshots on seeds 60000 .. 60000+num_tasks-1.
     env = mp.make_push_env()
+    if hide_marker:
+        mp.hide_goal_marker(env)
     unique_groups = sorted(np.unique(groups_all))[:num_tasks]
 
     # --- Stage 1: Fixed ACT vs. PRED candidate bank (64 smooth chunks per task) ---
@@ -129,6 +134,7 @@ def run_metaworld_benchmark(
     # --- Stage 2: Paired Closed-Loop Control ---
     cl_rows = []
     cl_errors = {c["name"]: [] for c in conditions}
+    cl_native_errors = {c["name"]: [] for c in conditions}
     cl_best = {c["name"]: [] for c in conditions}
     cl_s5 = {c["name"]: [] for c in conditions}
     cl_s3 = {c["name"]: [] for c in conditions}
@@ -139,7 +145,16 @@ def run_metaworld_benchmark(
         for t_idx, gid in enumerate(unique_groups):
             idxs = np.where(groups_all == gid)[0]
             task_seed = int(seeds_all[idxs[0]])
-            goal_puck_xyz = puck_all[idxs[0], :3].copy()
+            native_goal_puck_xyz = puck_all[idxs[0], :3].copy()
+
+            # Goal-swap control: show the NEXT task's goal photo from this task's start state.
+            if goal_swap:
+                swap_gid = unique_groups[(t_idx + 1) % len(unique_groups)]
+                goal_idxs = np.where(groups_all == swap_gid)[0]
+                goal_puck_xyz = puck_all[goal_idxs[0], :3].copy()
+            else:
+                goal_idxs = idxs
+                goal_puck_xyz = native_goal_puck_xyz.copy()
 
             # Reset environment and run standard 40-step warmup (identical across all methods).
             obs = mp.reset_task(env, task_seed)
@@ -147,28 +162,12 @@ def run_metaworld_benchmark(
             start_snap = mp.snapshot(env)
             start_obs = mp.observe(env)
             start_enc = model.encode(start_obs)
+            init_err = float(puck_metrics_cm(mp.puck_pose(env)[:3], goal_puck_xyz)["error_3d_cm"])
 
-            # Build goal tensors: either unbiased full-workspace hands from test_data, OR
-            # matched near-goal hands (y = 0.85 m, matching the earlier 4.47 cm MSE setup).
-            if hand_mode == "near_goal":
-                mp.run_expert(env, obs, 30)
-                g_snap = mp.snapshot(env)
-                goal_puck_xyz = mp.puck_pose(env)[:3].copy()
-                # Two deterministic near-goal distractor hands offset +/- 10 cm in x.
-                g_feats = []
-                for dx in (-0.10, 0.10):
-                    mp.restore(env, g_snap)
-                    tx = float(np.clip(goal_puck_xyz[0] + dx, -0.20, 0.20))
-                    ty = float(np.clip(goal_puck_xyz[1] + 0.02, 0.58, 0.86))
-                    mp.move_hand_to_xy_keep_puck(env, np.array([tx, ty]))
-                    g_enc = model.encode(mp.observe(env))["visual"][0, 0]
-                    g_feats.append(g_enc.reshape(-1, g_enc.shape[-1]).float())
-                goal_bank_dev = torch.stack(g_feats, dim=0).to(device)  # [2, 256, 384]
-            else:
-                goal_bank_dev = vis_all[idxs].to(device=device, dtype=torch.float32)  # [K, 256, 384]
+            goal_bank_dev = vis_all[goal_idxs].to(device=device, dtype=torch.float32)  # [K, 256, 384]
 
             # --- Evaluate ACT vs. PRED candidate bank on the first 12 tasks ---
-            if t_idx < min(12, num_tasks):
+            if (not skip_bank) and t_idx < min(12, num_tasks):
                 bank_rng = np.random.default_rng(np.random.SeedSequence([9900, task_seed]))
                 raw_norm = bank_rng.normal(size=(1, 64, horizon, action_dim)).astype(np.float32)
                 cand_actions = np.clip(
@@ -256,9 +255,12 @@ def run_metaworld_benchmark(
                             if cur_err < best_err:
                                 best_err = cur_err
 
-                final_m = puck_metrics_cm(mp.puck_pose(env)[:3], goal_puck_xyz)
+                final_puck_xyz = mp.puck_pose(env)[:3].copy()
+                final_m = puck_metrics_cm(final_puck_xyz, goal_puck_xyz)
+                native_err = float(puck_metrics_cm(final_puck_xyz, native_goal_puck_xyz)["error_3d_cm"])
                 ferr = float(final_m["error_3d_cm"])
                 cl_errors[name].append(ferr)
+                cl_native_errors[name].append(native_err)
                 cl_best[name].append(best_err)
                 cl_s5[name].append(float(final_m["success_5cm"]))
                 cl_s3[name].append(float(final_m["success_3cm"]))
@@ -266,25 +268,35 @@ def run_metaworld_benchmark(
                 cl_rows.append({
                     "condition": name,
                     "task_seed": task_seed,
-                    "hand_mode": hand_mode,
+                    "hand_mode": "goal_swap" if goal_swap else hand_mode,
+                    "init_error_cm": round(init_err, 4),
                     "final_error_cm": round(ferr, 4),
+                    "native_goal_error_cm": round(native_err, 4),
                     "best_error_cm": round(best_err, 4),
                     "drift_cm": round(ferr - best_err, 4),
                     "success_5cm": int(final_m["success_5cm"]),
                     "success_3cm": int(final_m["success_3cm"]),
                     "success_2cm": int(final_m["success_2cm"]),
+                    "final_puck_x": round(float(final_puck_xyz[0]), 4),
+                    "final_puck_y": round(float(final_puck_xyz[1]), 4),
+                    "final_puck_z": round(float(final_puck_xyz[2]), 4),
+                    "goal_puck_x": round(float(goal_puck_xyz[0]), 4),
+                    "goal_puck_y": round(float(goal_puck_xyz[1]), 4),
+                    "goal_puck_z": round(float(goal_puck_xyz[2]), 4),
                 })
 
             if (t_idx + 1) % 6 == 0 or (t_idx + 1) == len(unique_groups):
                 snap_str = " | ".join(f"{c['name']}={np.mean(cl_errors[c['name']]):.2f}cm" for c in conditions)
-                print(f"[mw/{hand_mode}] {t_idx + 1}/{len(unique_groups)} ({perf_counter() - t0:.1f}s) :: {snap_str}")
+                tag = "goal_swap" if goal_swap else hand_mode
+                print(f"[mw/{tag}] {t_idx + 1}/{len(unique_groups)} ({perf_counter() - t0:.1f}s) :: {snap_str}")
     finally:
         env.close()
 
     # Aggregate statistics & paired bootstrap vs. first baseline condition.
     base_name = conditions[0]["name"]
     base_arr = np.asarray(cl_errors[base_name], dtype=np.float64)
-    summary = {"env": "metaworld", "hand_mode": hand_mode, "num_tasks": len(unique_groups), "conditions": {}}
+    tag = "goal_swap" if goal_swap else hand_mode
+    summary = {"env": "metaworld", "hand_mode": tag, "hide_marker": hide_marker, "num_tasks": len(unique_groups), "conditions": {}}
     for c in conditions:
         name = c["name"]
         arr = np.asarray(cl_errors[name], dtype=np.float64)
@@ -296,18 +308,19 @@ def run_metaworld_benchmark(
             "iqm_cm": round(iqm(arr), 3),
             "best_cm": round(float(np.mean(cl_best[name])), 3),
             "drift_cm": round(float(np.mean(arr - np.asarray(cl_best[name]))), 3),
+            "native_goal_mean_cm": round(float(np.mean(cl_native_errors[name])), 3),
             "success_5cm": round(float(np.mean(cl_s5[name])), 4),
             "success_3cm": round(float(np.mean(cl_s3[name])), 4),
             "success_2cm": round(float(np.mean(cl_s2[name])), 4),
             "paired_vs_base_cm": [round(diff_mean, 3), round(diff_lo, 3), round(diff_hi, 3)],
-            "bank_act_regret_cm": round(float(np.mean(bank_act_regret[name])), 3),
-            "bank_pred_regret_cm": round(float(np.mean(bank_pred_regret[name])), 3),
-            "bank_pred_spearman": round(float(np.mean(bank_pred_rho[name])), 3),
+            "bank_act_regret_cm": round(float(np.mean(bank_act_regret[name])), 3) if bank_act_regret[name] else None,
+            "bank_pred_regret_cm": round(float(np.mean(bank_pred_regret[name])), 3) if bank_pred_regret[name] else None,
+            "bank_pred_spearman": round(float(np.mean(bank_pred_rho[name])), 3) if bank_pred_rho[name] else None,
         }
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"summary_{hand_mode}.json").write_text(json.dumps(summary, indent=2) + "\n")
-    with (out_dir / f"episodes_{hand_mode}.csv").open("w", newline="") as f:
+    (out_dir / f"summary_{tag}.json").write_text(json.dumps(summary, indent=2) + "\n")
+    with (out_dir / f"episodes_{tag}.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(cl_rows[0].keys()))
         writer.writeheader()
         writer.writerows(cl_rows)
@@ -354,8 +367,11 @@ def run_pusht_benchmark(
     unique_groups = sorted(np.unique(groups_all))[:num_tasks]
 
     cl_errors = {c["name"]: [] for c in conditions}
+    cl_combined = {c["name"]: [] for c in conditions}
+    cl_angle = {c["name"]: [] for c in conditions}
     cl_best = {c["name"]: [] for c in conditions}
     cl_s20 = {c["name"]: [] for c in conditions}
+    cl_pose_succ = {c["name"]: [] for c in conditions}
     cl_rows = []
     t0 = perf_counter()
 
@@ -379,7 +395,9 @@ def run_pusht_benchmark(
                 k_use = int(cfg_c.get("goal_k", 1))
                 g_in = goal_bank_dev[0] if k_use == 1 else goal_bank_dev[:k_use]
                 prev_plan = None
-                best_pos_err = float(physical_errors(start_state[2:5][None], goal_pose)[0][0])
+                p0, a0, c0, s0 = physical_errors(start_state[2:5][None], goal_pose)
+                best_pos_err = float(p0[0])
+                cur_err, cur_ang_deg, cur_comb, cur_psucc = float(p0[0]), float(np.rad2deg(a0[0])), float(c0[0]), int(s0[0])
 
                 for rep in range(replans):
                     if cfg_c["planner"] == "standard_cem":
@@ -406,45 +424,66 @@ def run_pusht_benchmark(
                     for norm_act in chunk.reshape(-1, 2):
                         raw_obs, _, _, info = env.step(norm_act * act_std + act_mean)
                     cur_pose = np.asarray(info["state"][2:5], dtype=np.float64)
-                    cur_err = float(physical_errors(cur_pose[None], goal_pose)[0][0])
+                    pe, ae, ce, ps = physical_errors(cur_pose[None], goal_pose)
+                    cur_err = float(pe[0])
+                    cur_ang_deg = float(np.rad2deg(ae[0]))
+                    cur_comb = float(ce[0])
+                    cur_psucc = int(ps[0])
                     if cur_err < best_pos_err:
                         best_pos_err = cur_err
 
-                final_err = cur_err
-                cl_errors[name].append(final_err)
+                cl_errors[name].append(cur_err)
+                cl_combined[name].append(cur_comb)
+                cl_angle[name].append(cur_ang_deg)
                 cl_best[name].append(best_pos_err)
-                cl_s20[name].append(float(final_err <= 20.0))
+                cl_s20[name].append(float(cur_err <= 20.0))
+                cl_pose_succ[name].append(float(cur_psucc))
                 cl_rows.append({
                     "condition": name,
                     "task_id": int(gid),
-                    "final_error_px": round(final_err, 4),
+                    "final_error_px": round(cur_err, 4),
+                    "angle_error_deg": round(cur_ang_deg, 4),
+                    "combined_error": round(cur_comb, 4),
                     "best_error_px": round(best_pos_err, 4),
-                    "drift_px": round(final_err - best_pos_err, 4),
-                    "success_20px": int(final_err <= 20.0),
+                    "drift_px": round(cur_err - best_pos_err, 4),
+                    "success_20px": int(cur_err <= 20.0),
+                    "pose_success": int(cur_psucc),
                 })
 
             if (t_idx + 1) % 10 == 0 or (t_idx + 1) == len(unique_groups):
-                snap_str = " | ".join(f"{c['name']}={np.mean(cl_errors[c['name']]):.2f}px" for c in conditions)
+                snap_str = " | ".join(
+                    f"{c['name']}={np.mean(cl_errors[c['name']]):.1f}px/comb={np.mean(cl_combined[c['name']]):.1f}"
+                    for c in conditions
+                )
                 print(f"[pusht] {t_idx + 1}/{len(unique_groups)} ({perf_counter() - t0:.1f}s) :: {snap_str}")
     finally:
         env.close()
 
     base_name = conditions[0]["name"]
     base_arr = np.asarray(cl_errors[base_name], dtype=np.float64)
+    base_comb = np.asarray(cl_combined[base_name], dtype=np.float64)
     summary = {"env": "pusht", "num_tasks": len(unique_groups), "conditions": {}}
     for c in conditions:
         name = c["name"]
         arr = np.asarray(cl_errors[name], dtype=np.float64)
+        carr = np.asarray(cl_combined[name], dtype=np.float64)
         mean_e, lo_e, hi_e = bootstrap_ci(arr)
         diff_mean, diff_lo, diff_hi = bootstrap_ci(arr - base_arr)
+        c_mean, c_lo, c_hi = bootstrap_ci(carr)
+        cd_mean, cd_lo, cd_hi = bootstrap_ci(carr - base_comb)
         summary["conditions"][name] = {
             "mean_px": round(mean_e, 3),
             "ci95_px": [round(lo_e, 3), round(hi_e, 3)],
             "iqm_px": round(iqm(arr), 3),
+            "combined_mean": round(c_mean, 3),
+            "combined_ci95": [round(c_lo, 3), round(c_hi, 3)],
+            "angle_mean_deg": round(float(np.mean(cl_angle[name])), 2),
             "best_px": round(float(np.mean(cl_best[name])), 3),
             "drift_px": round(float(np.mean(arr - np.asarray(cl_best[name]))), 3),
             "success_20px": round(float(np.mean(cl_s20[name])), 4),
+            "pose_success": round(float(np.mean(cl_pose_succ[name])), 4),
             "paired_vs_base_px": [round(diff_mean, 3), round(diff_lo, 3), round(diff_hi, 3)],
+            "paired_vs_base_combined": [round(cd_mean, 3), round(cd_lo, 3), round(cd_hi, 3)],
         }
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -462,7 +501,10 @@ def main() -> None:
     parser.add_argument("--test-features", type=Path, required=True)
     parser.add_argument("--conditions-json", type=Path, required=True)
     parser.add_argument("--tasks", type=int, default=24)
-    parser.add_argument("--hand-mode", choices=("unbiased", "near_goal", "both"), default="both")
+    parser.add_argument("--hand-mode", choices=("unbiased",), default="unbiased")
+    parser.add_argument("--skip-bank", action="store_true")
+    parser.add_argument("--goal-swap", action="store_true")
+    parser.add_argument("--hide-goal-marker", action="store_true")
     parser.add_argument("--device", default="mps")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -471,13 +513,19 @@ def main() -> None:
     model = load_world_model(args.env, device=args.device)
 
     if args.env == "metaworld":
-        modes = ["unbiased", "near_goal"] if args.hand_mode == "both" else [args.hand_mode]
-        for mode in modes:
-            res = run_metaworld_benchmark(
-                model, args.test_features, conditions, num_tasks=args.tasks, hand_mode=mode, out_dir=args.output
-            )
-            print(f"\n=== META-WORLD SUMMARY ({mode}) ===")
-            print(json.dumps(res, indent=2))
+        res = run_metaworld_benchmark(
+            model,
+            args.test_features,
+            conditions,
+            num_tasks=args.tasks,
+            hand_mode=args.hand_mode,
+            skip_bank=args.skip_bank,
+            goal_swap=args.goal_swap,
+            hide_marker=args.hide_goal_marker,
+            out_dir=args.output,
+        )
+        print(f"\n=== META-WORLD SUMMARY ({res['hand_mode']}) ===")
+        print(json.dumps(res, indent=2))
     else:
         res = run_pusht_benchmark(
             model, args.test_features, conditions, num_tasks=args.tasks, out_dir=args.output

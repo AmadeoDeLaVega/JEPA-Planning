@@ -365,8 +365,10 @@ def unified_goal_loss(
     batch = emb_a.shape[0]
     labels = torch.arange(batch, device=emb_a.device)
 
-    # 1) Direct invariance: same-object views (even across arm poses & rollout blur) must match.
+    # 1) Direct invariance: used in VICReg and combined InfoNCE+VICReg; omitted in pure InfoNCE
+    #    so pure InfoNCE vs. InfoNCE+VICReg is an exact single-variable ablation.
     loss_inv = torch.diagonal(dist_matrix).mean()
+    inv_weight = mu_inv if loss_type in ("vicreg", "infonce_vicreg") else 0.0
 
     # 2) Symmetric in-batch InfoNCE: pull matched object poses closer than all B-1 other targets.
     if loss_type in ("infonce", "infonce_vicreg"):
@@ -381,21 +383,14 @@ def unified_goal_loss(
     loss_var = torch.zeros((), device=emb_a.device)
     loss_cov = torch.zeros((), device=emb_a.device)
     if loss_type in ("vicreg", "infonce_vicreg"):
-        pooled_loc = torch.cat([loc_a.mean(dim=1), loc_b.mean(dim=1)], dim=0)  # [2B, rank]
-        v_loc, c_loc = _vicreg_var_cov(pooled_loc, gamma=1.0)
+        # Compute VICReg on patch-level micro channels (flattened across samples & active patches)
+        # so the regularizer directly constrains the actual embedding space used for distance.
+        patch_tokens = torch.cat([loc_a, loc_b], dim=0).reshape(-1, head.rank)
+        v_loc, c_loc = _vicreg_var_cov(patch_tokens, gamma=1.0)
         loss_var = loss_var + v_loc
         loss_cov = loss_cov + c_loc
 
-        # Keep every macro keypoint moving with the object instead of freezing on a dead wall patch.
-        # Note: we intentionally do NOT penalize off-diagonal covariance across keypoints, because
-        # multiple keypoints tracking the same rigid 2D/3D object are naturally correlated!
-        if kp_a is not None and head.lambda_kp > 0.0:
-            kp_all = torch.cat([kp_a, kp_b], dim=0)  # [2B, 2C]
-            kp_std = torch.sqrt(kp_all.var(dim=0, unbiased=False) + 1e-6)
-            loss_var = loss_var + F.relu(kp_var_target - kp_std).mean()
-
-    # Also evaluate keypoint-only InfoNCE when arch='pasr' so the macro branch learns sharp
-    # object localization even while the micro branch refines fine sub-2 cm geometry.
+    # Optional keypoint-only InfoNCE only when keypoint branch is explicitly enabled (lambda_kp > 0).
     loss_kp_nce = torch.zeros((), device=emb_a.device)
     if kp_a is not None and head.lambda_kp > 0.0 and loss_type in ("infonce", "infonce_vicreg"):
         ka_sq = kp_a.square().sum(dim=-1, keepdim=True)
@@ -406,7 +401,7 @@ def unified_goal_loss(
             + F.cross_entropy(-kp_dist.transpose(0, 1) / tau, labels)
         )
 
-    total = loss_nce + 0.5 * loss_kp_nce + mu_inv * loss_inv + mu_var * loss_var + mu_cov * loss_cov
+    total = loss_nce + 0.5 * loss_kp_nce + inv_weight * loss_inv + mu_var * loss_var + mu_cov * loss_cov
     metrics = {
         "loss_total": float(total.detach()),
         "loss_nce": float(loss_nce.detach()),
