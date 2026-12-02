@@ -10,10 +10,12 @@ import yaml
 from experiments.train_pusht_quasimetric_cost import (
     build_cost,
     load_or_build_cache,
+    seeded_cost,
     train,
     validate,
     validate_config,
     validation_samples,
+    weights_hash,
 )
 from jepa_planning import ROOT
 from jepa_planning.quasimetric_cost import QuasimetricCost
@@ -72,6 +74,23 @@ def test_cost_matches_the_config(config):
     cost = build_cost(config)
 
     assert (cost.components, cost.component_dim) == (config["components"], config["component_dim"])
+
+
+def test_initial_weights_depend_only_on_the_seed(config):
+    first = weights_hash(seeded_cost(config))
+    torch.rand(1000)  # building the feature cache draws random numbers; reusing one does not
+
+    assert weights_hash(seeded_cost(config)) == first
+    assert weights_hash(seeded_cost({**config, "seed": config["seed"] + 1})) != first
+
+
+def test_weights_hash_changes_with_any_weight(toy):
+    cost, _ = toy
+    before = weights_hash(cost)
+    with torch.no_grad():
+        cost.encoder[0].weight[0, 0] += 1.0
+
+    assert weights_hash(cost) != before
 
 
 def fake_build(calls):

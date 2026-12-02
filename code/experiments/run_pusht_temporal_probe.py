@@ -42,6 +42,7 @@ from experiments.run_pusht_multi_goal_probe import (  # noqa: E402
     validate_config,
     write_csv,
 )
+from experiments.train_pusht_quasimetric_cost import build_cost  # noqa: E402
 from jepa_planning import ROOT  # noqa: E402
 from jepa_planning.goal_costs import pairwise_squared_goal_distance  # noqa: E402
 from jepa_planning.model import load_world_model  # noqa: E402
@@ -51,17 +52,28 @@ from jepa_planning.temporal_cost import TemporalCost, blend_costs, photo_agreeme
 METRICS = ("combined_error", "regret", "success", "rank_correlation")
 
 
-def load_cost(path: Path, device: torch.device) -> TemporalCost:
-    """Load a trained temporal cost for evaluation."""
+def load_cost(path: Path, device: torch.device) -> torch.nn.Module:
+    """Load a trained goal cost for evaluation.
+
+    The checkpoint's ``kind`` picks the head: ``quasimetric``, or the temporal
+    cost for checkpoints saved before the field existed.
+    """
     saved = torch.load(path, map_location=device, weights_only=True)
     config = saved["config"]
-    cost = TemporalCost(width=config["width"], hidden=config["hidden"]).to(device)
+    kind = saved.get("kind", "temporal")
+    if kind == "quasimetric":
+        cost = build_cost(config)
+    elif kind == "temporal":
+        cost = TemporalCost(width=config["width"], hidden=config["hidden"])
+    else:
+        raise ValueError(f"unknown cost kind in {path}: {kind}")
+    cost = cost.to(device)
     cost.load_state_dict(saved["state_dict"])
     return cost.eval()
 
 
 @torch.inference_mode()
-def temporal_costs(cost: TemporalCost, candidates: torch.Tensor, goals: torch.Tensor) -> np.ndarray:
+def temporal_costs(cost: torch.nn.Module, candidates: torch.Tensor, goals: torch.Tensor) -> np.ndarray:
     """Return a [N, K] matrix of predicted steps to each goal photo."""
     device = next(cost.parameters()).device
     candidates = candidates.to(device)

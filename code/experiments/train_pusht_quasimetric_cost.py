@@ -26,6 +26,7 @@ check.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -101,6 +102,26 @@ def build_cost(config: dict) -> QuasimetricCost:
     )
 
 
+def seeded_cost(config: dict) -> QuasimetricCost:
+    """Construct the cost with initial weights that depend on ``config["seed"]`` alone.
+
+    Seeding here, immediately before construction, matters: building the feature
+    cache loads the world model, which draws random numbers, while reusing a
+    cache does not. Seeding earlier would give the two cases different weights.
+    """
+    torch.manual_seed(config["seed"])
+    return build_cost(config)
+
+
+def weights_hash(module: torch.nn.Module) -> str:
+    """SHA-256 of a module's weights, to check that two runs started from the same ones."""
+    digest = hashlib.sha256()
+    for name, tensor in sorted(module.state_dict().items()):
+        digest.update(name.encode())
+        digest.update(tensor.detach().cpu().numpy().tobytes())
+    return digest.hexdigest()
+
+
 def load_or_build_cache(
     directory: Path,
     key: dict,
@@ -151,13 +172,15 @@ def validation_samples(counts: np.ndarray, seed: int) -> dict[str, tuple]:
 def validate(cost: QuasimetricCost, cache, counts, samples: dict, device, chunk: int = 512) -> dict:
     """Check the step rule and the recorded-gap bound on unseen episodes.
 
-    - ``val_step_distance`` and ``val_violation``: recorded steps should cost
-      about one, as on training episodes. ``val_step_p10/p50/p90`` show the
-      spread, which the mean hides: every step should be near one, not just
-      the average.
+    - ``val_violation``: the constrained quantity, the mean squared excess of a
+      recorded step's cost over one. The rule holds when it is at most
+      ``slack ** 2``. Nothing bounds a step's cost from below, so a step that
+      costs less than one, even zero, satisfies it.
+    - ``val_step_distance`` and ``val_step_p10/p50/p90``: the mean and spread of
+      recorded-step costs, for description. Only the part above one is penalized.
     - ``val_gap_ratio``: mean distance over recorded gap for same-episode pairs.
-      With every step near one it should be at most about ``1 + slack``; below
-      one means the cost found shorter routes than the recording took.
+      A value below one is allowed and does not by itself show that the cost
+      found a shorter route: cheap steps give the same number.
     - ``val_order_accuracy``: how often the next recorded frame is scored nearer
       the same goal ahead.
     """
@@ -245,7 +268,6 @@ def main() -> None:
     started = perf_counter()
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True))
-    torch.manual_seed(config["seed"])
     args.output.mkdir(parents=True)
 
     model = {}
@@ -260,7 +282,9 @@ def main() -> None:
     cache, counts, val_cache, val_counts = load_or_build_cache(cache_dir, key, build)
     model.clear()
 
-    cost = build_cost(config).to(device)
+    cost = seeded_cost(config)
+    initial_weights = weights_hash(cost)
+    cost = cost.to(device)
     history = train(cost, cache, counts, val_cache, val_counts, config, device, checkpoints=args.output / "checkpoints")
     torch.save({"kind": "quasimetric", "state_dict": cost.state_dict(), "config": config},
                args.output / "quasimetric_cost.pt")
@@ -274,6 +298,7 @@ def main() -> None:
         "git_dirty": dirty,
         "torch": torch.__version__,
         "command": sys.argv,
+        "initial_weights_sha256": initial_weights,
         "feature_cache": str(args.cache) if args.cache else None,
         "elapsed_seconds": perf_counter() - started,
         "history": history,

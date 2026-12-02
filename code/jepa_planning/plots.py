@@ -44,7 +44,6 @@ METHODS = {
     "quasimetric": ("Quasimetric", "Quasimetric cost"),
     "blend_quasi_0.2": ("Quasimetric blend, λ = 0.2", "Quasimetric cost"),
     "quasimetric_fast": ("Quasimetric, fast", "Quasimetric cost"),
-    "quasimetric_fast_11k": ("Quasimetric, fast, step 11k", "Quasimetric cost"),
 }
 # Metric id -> (label, lower is better).
 METRICS = {

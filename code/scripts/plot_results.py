@@ -150,8 +150,8 @@ def quasimetric_training():
     table = pd.read_csv(TABLES / "pusht_quasimetric_cost/training.csv")
     slack = 0.25
     panels = [
-        ("val_step_distance", "Mean recorded-step cost", (1.0, 1 + slack), False),
-        ("val_step_p90", "90th-percentile recorded-step cost", (1.0, 1 + slack), False),
+        ("val_step_distance", "Mean recorded-step cost", True, False),
+        ("val_step_p90", "90th-percentile recorded-step cost", True, False),
         ("val_violation", "Step-rule violation (log scale)", None, True),
         ("multiplier", "Multiplier on the step rule", None, False),
         ("val_gap_ratio", "Distance ÷ recorded gap", None, False),
@@ -161,9 +161,10 @@ def quasimetric_training():
     styles = [{"color": "#9085e9", "linestyle": "--"}, {"color": "#6250d6", "linestyle": "-"},
               {"color": "#3f2fa8", "linestyle": ":"}]  # violet steps, one per run
     figure, axes = plt.subplots(2, 3, figsize=(15, 7.5))
-    for axis, (column, title, band, log) in zip(axes.flat, panels):
-        if band:
-            axis.axhspan(*band, color=plots.GRID, label="target, 1 to 1 + slack")
+    for axis, (column, title, one_step, log) in zip(axes.flat, panels):
+        if one_step:  # the rule has no target band: only the part of a step's cost above one is penalized
+            axis.axhline(1.0, color=plots.INK, linestyle="--", linewidth=1.2,
+                         label="one step: only cost above this is penalized")
         if column == "val_violation":
             axis.axhline(slack**2, color=plots.INK, linestyle=":", linewidth=1.2, label="limit, slack² = 0.0625")
         if column == "val_order_accuracy":

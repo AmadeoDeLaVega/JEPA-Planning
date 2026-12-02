@@ -1,11 +1,10 @@
 # Minimum-step (quasimetric) goal cost on PushT
 
-**Status:** trained twice and analysed on the dev banks and branching copies in
-`code/debug/temporal_cost.ipynb` (Steps 2–11). A retrain with a faster multiplier
-beats the temporal cost at comparing branches at every checkpoint, but never MSE,
-and its probe results do not beat MSE either. Checkpoints that enforce the step
-rule better do worse, so the shortest-path explanation does not hold up. Nothing
-has been run on the evaluation seeds.
+The two multiplier rates both beat temporal at branching early in training.
+At the final checkpoint the fast rate reduced validation violation from 2.64 to
+0.26 and increased dev probe regret by 4.41. MSE had the best aggregate score on
+branching and probe regret across all 40 checkpoints. The comparison covers eight training
+scenes and three dev banks.
 
 ## Why
 
@@ -289,43 +288,48 @@ multiplier was still rising at the end. The mean recorded step now sits near 1, 
 the rule only caps steps from above: the 10th percentile is about 0.27, so short
 distances vary about fivefold.
 
-### All 20 checkpoints: better than temporal at branching, not because of the rule
+### Slow and fast multipliers at matched training steps
 
-Every checkpoint was scored on the branching copies and the dev probe (notebook
-Step 11; features shared, so the checkpoints see identical candidates).
+The slow rerun (`results/pusht_quasimetric_cost/slow_multiplier_rerun_seed_20261201`)
+saved the same 20 checkpoints, one every 1,000 steps. Each pair was scored on the
+same eight branching scenes and three dev banks. Higher correlation among the 16
+nearest candidates and lower regret are better. Brackets give paired 95% intervals.
 
-| | MSE | Temporal | First run | Fast multiplier, 20 checkpoints |
-|---|---|---|---|---|
-| Branching, rank correlation of nearest 16 | **0.32** | 0.10 | 0.10 | 0.12–0.25 (best: step 1,000) |
-| Probe regret | **7.30** | 10.41 | 10.54 | 9.6–14.5 (best: step 2,000) |
+| Comparison | Branching correlation, fast − slow | Probe regret, fast − slow |
+|---|---:|---:|
+| Step 1,000 | −0.012 [−0.059, +0.032] | −0.57 [−4.02, +1.94] |
+| Step 20,000 | +0.038 [−0.081, +0.172] | +4.41 [+1.26, +8.01] |
+| Mean over 20 paired steps | +0.023 [−0.007, +0.055] | +1.80 [+0.15, +3.89] |
 
-- **All 20 checkpoints beat the temporal cost at branching; none beats MSE.** The
-  best probe regret (9.6) beats the temporal cost but not MSE.
-- **Enforcing the rule does not explain it.** Across the checkpoints, validation
-  violation correlates *positively* with branching (ρ = +0.53, p = 0.015): the
-  earliest checkpoints, which still break the rule about as badly as the first
-  run's final weights, rank branches best. Branching gets worse with training
-  (ρ = −0.56, p = 0.010), and probe regret tends to as well (ρ = +0.42, p = 0.06).
-- **One checkpoint is not a result.** Checkpoints differ by about as much as the
-  methods. An earlier version of this doc reported step 11,000 alone (0.23, chosen
-  by lowest validation violation) as passing the stop rule; scoring all 20 showed
-  it was neither special nor evidence for the rule.
+At step 1,000, the slow and fast branching correlations were 0.262 and 0.249.
+Both exceeded temporal (0.099) in seven of eight scenes. The original slow run's
+0.102 came from its final checkpoint. It falls within the slow rerun's late
+range. Across the 20 checkpoints, 19 slow and 20 fast checkpoint means exceeded
+temporal at branching. None exceeded MSE (0.321) or improved on MSE's regret (7.295).
 
-Both runs ignore the photo's agent (`agent_weight` ≈ 0). The best blend with MSE
+At step 20,000 the fast rate lowered validation violation from 2.64 to 0.26
+(limit 0.0625). Its regret rose from 9.42 to 13.83 and was worse in all three
+banks. Each bank also favored slow on regret averaged over checkpoints. The
+intervals for branching differences span zero in all three comparisons.
+
+The paired scoring tables on the desktop are `artifacts/tools/both_runs_by_step.csv`,
+`artifacts/tools/both_runs_branch_rows.csv` and `artifacts/tools/both_runs_probe_rows.csv`.
+The intervals describe sampling uncertainty over scenes or banks and their tasks. Each
+rate has one training trajectory. The slow rerun's initial weight hash begins
+`df49bba91e78`. The weight comparison supports a shared start, although the fast
+run's initial hash is unavailable. The evaluation seeds remain unused for this comparison.
+
+In the original and fast runs the head largely ignores the photo's agent (`agent_weight` ≈ 0). The best blend with MSE
 improves dev regret by about the same amount whichever quasimetric model is used
 (+1.65 to +1.96 for the first run, step 11,000 and the final weights), so the
 blend's gain does not track the quasimetric cost's quality.
 
 ## Conclusion
 
-Targeting the fewest steps instead of elapsed time has not produced a better
-planning cost. The faster-multiplier run compares branching candidates better than
-the temporal cost at every checkpoint (0.12–0.25 vs 0.10) but never as well as MSE
-(0.32), and none of its checkpoints beats MSE on the probe. The improvement over the
-first run is largest early in training and shrinks as the step rule tightens, so it
-is not explained by better shortest paths; what the faster multiplier changes early
-on is still unexplained. What the quasimetric cost does consistently is ignore the
-agent in the goal photo, which raises photo agreement.
+Both rates learned to rank branching candidates above temporal early in training.
+Increasing the multiplier rate improved validation feasibility. Its effect on
+branching is uncertain, and it increased dev probe regret at the final checkpoint
+and on average across checkpoints. Feature MSE led both comparisons throughout.
 
 Open directions, if this is pursued further:
 

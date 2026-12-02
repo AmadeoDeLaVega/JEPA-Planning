@@ -309,14 +309,12 @@ The analysis points to the training labels as the cause: they never compare
 branches. Object poses could compare branches directly, but that would train
 on what the probe grades and drop the idea of a temporal cost.
 
-The follow-up keeps transition data but changes the target from elapsed time to
-the fewest steps. A quasimetric cost, which obeys the triangle inequality,
-stitches recorded steps across episodes. A retrain with a faster multiplier
-compares branching candidates better than the temporal cost at every checkpoint
-(rank correlation among the 16 nearest 0.12–0.25 vs 0.10) but never as well as MSE
-(0.32), and it does not beat MSE on the probe. Enforcing its step rule more tightly
-made it worse, not better. It ignores the goal photo's agent. See
-`docs/pusht_quasimetric_cost.md`.
+The quasimetric follow-up targets minimum steps using recorded transitions. At
+step 1,000, both the slow and fast multiplier rates ranked the nearest 16
+branching candidates above temporal (0.262 and 0.249 vs 0.099). At step 20,000,
+the fast rate gave lower validation violation and higher probe regret in all
+three dev banks. Neither run beat MSE on either measure at any checkpoint.
+See `docs/pusht_quasimetric_cost.md` for the paired comparisons.
 
 In closed loop the temporal cost alone was clearly worse. The blend was
 inconclusive and also behind multi-goal averaging.

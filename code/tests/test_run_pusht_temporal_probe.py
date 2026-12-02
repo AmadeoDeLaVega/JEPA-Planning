@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from experiments.run_pusht_temporal_probe import evaluate, load_cost, mse_costs, task_record, temporal_costs
+from jepa_planning.quasimetric_cost import QuasimetricCost
 from jepa_planning.temporal_cost import TemporalCost
 
 
@@ -34,6 +35,25 @@ def test_load_cost_restores_trained_weights(tmp_path):
 
     assert not restored.training
     torch.testing.assert_close(restored.goal_projection.weight, cost.goal_projection.weight)
+
+
+def test_load_cost_restores_a_quasimetric_checkpoint(tmp_path):
+    config = {"width": 4, "hidden": 16, "components": 4, "component_dim": 4}
+    cost = QuasimetricCost(**config)
+    torch.save({"kind": "quasimetric", "state_dict": cost.state_dict(), "config": config}, tmp_path / "cost.pt")
+
+    restored = load_cost(tmp_path / "cost.pt", torch.device("cpu"))
+
+    assert isinstance(restored, QuasimetricCost) and not restored.training
+    for name, tensor in cost.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[name], tensor)
+
+
+def test_load_cost_rejects_an_unknown_kind(tmp_path):
+    torch.save({"kind": "other", "state_dict": {}, "config": {}}, tmp_path / "cost.pt")
+
+    with pytest.raises(ValueError, match="unknown cost kind"):
+        load_cost(tmp_path / "cost.pt", torch.device("cpu"))
 
 
 POSES = np.array([[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]])
