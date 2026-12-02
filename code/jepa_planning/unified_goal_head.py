@@ -1,33 +1,29 @@
-"""Unified Predictor-Aligned Spatial-Residual Goal Model (PASR-Head) for frozen DINO-WM.
+"""Unified Goal-Cost Models (PASR / Residual / Linear / APRA) for frozen DINO-WM.
 
 Why this model exists:
 - A frozen DINO-WM represents each camera frame as a 16x16 grid of 384-dim ViT patches.
 - Plain patch MSE compares every feature equally, so a goal photo with a different robot
   arm/pusher position tricks the planner into chasing the robot instead of the object.
-- A purely pointwise linear head ``sum_p w_p ||L (z_p - g_p)||^2`` works well on large 2D
-  objects (PushT T-block spans ~5x5 patches), but goes completely flat past ~5 cm on small
-  3D objects (Meta-World 4 cm puck spans ~1.2 patches): once the predicted puck and goal
-  puck do not overlap on the 16x16 grid, patch-by-patch differences stop giving a gradient.
-
-How PASR-Head fixes both issues with simple, explainable math (~93K trainable params):
-1. Macro branch (Spatial-Softmax Keypoints): maps the 16x16 patch grid into C=16 attention
-   heatmaps, takes the expected 2D grid coordinates ``(u_c, v_c) in [-1, 1]^2`` of each
-   channel, and compares keypoint positions by plain squared Euclidean distance. Because
-   coordinates are continuous across the whole grid, two non-overlapping puck blobs still
-   have a smooth quadratic gradient from 0 cm all the way to 25 cm — with zero coordinate
-   labels during training.
-2. Micro branch (Residual Patch-Channel Adapter): extends the proposal's linear head ``L``
-   (384 -> 32) with a lightweight zero-initialized residual MLP + 3x3 depthwise conv so
-   fine local pose, contact geometry, and orientation alignment remain sharp below 2 cm.
-3. Clean Contrastive + VICReg training: pulls same-object views (including 6-step
-   ViTPredictor rollouts paired with clean relocated-hand goal photos) together, pushes
-   different object targets apart via InfoNCE, and prevents rank-1 collapse via standard
-   VICReg variance + off-diagonal covariance regularization (100% native MPS, no SVD).
+- Stage-1 observation heads (``arch='residual'`` or ``arch='linear'``) learn a shared
+  hand-invariant goal embedding ``Phi_goal(z)`` from static equivalence groups of photos
+  that share the same object pose under varied robot arm poses.
+- Stage-2 Asymmetric Predictor-Residual Adapter (``arch='apra'``) preserves the frozen
+  Stage-1 observation geometry ``Phi_goal`` bit-for-bit on real photos (static goals and
+  simulator audit states), while attaching a lightweight 14,464-parameter zero-initialized
+  residual bridge ``Delta_pred`` that maps blurry ViTPredictor rollout features ``z_pred``
+  into ``Phi_goal``-space:
+      ``Psi(z) = Phi_goal(z) + Delta_pred(z)``
+  Provenance routing guarantees strict Stage-1 parity on real observations:
+  - ``embed(z)`` and ``distance(cand, goal)`` ALWAYS apply ``Phi_goal`` to both sides
+    (unless ``use_pred_bridge=True`` is explicitly requested for diagnostics).
+  - ``rollout_costs(rollout, goal)`` ALWAYS applies ``Psi = embed_pred`` to predicted
+    rollout features and ``Phi_goal = embed`` to the clean goal photo(s).
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
 import math
 
@@ -35,6 +31,25 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+@dataclass
+class UnifiedHeadConfig:
+    """Serializable configuration for :class:`UnifiedGoalHead`."""
+
+    feature_dim: int = 384
+    rank: int = 32
+    num_keypoints: int = 16
+    hidden_dim: int = 96
+    lambda_kp: float = 0.65
+    grid_size: int = 16
+    arch: str = "residual"
+    base_arch: str = "residual"
+    mlp_scale: float = 0.15
+    conv_scale: float = 0.20
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 def compute_patch_variance_prior(
@@ -89,11 +104,17 @@ def compute_patch_variance_prior(
 
 
 class UnifiedGoalHead(nn.Module):
-    """Unified goal-cost network supporting both ``arch='pasr'`` and ``arch='linear'``.
+    """Unified goal-cost network supporting ``linear``, ``residual``, ``pasr``, and ``apra``.
 
-    Maps frozen DINO-WM patch grids ``[B, P, D]`` to a Euclidean embedding ``Phi(z)`` so
-    that single-goal distances, multi-goal prototypes (average of ``K`` goal embeddings),
-    and dense-horizon rollout costs all use the exact same squared L2 metric.
+    Maps frozen DINO-WM patch grids ``[B, P, D]`` to a Euclidean embedding ``Phi_goal(z)``
+    so that single-goal distances, multi-goal prototypes (average of ``K`` goal embeddings
+    in ``Phi_goal``-space), and dense-horizon rollout costs share one metric space.
+
+    When ``arch == 'apra'``, attaches a zero-initialized Asymmetric Predictor-Residual Adapter
+    bridge ``Delta_pred`` (14,464 params at ``D=384, r=32``) that reads the full ``D``-dim
+    patch features and produces ``Psi(z) = Phi_goal(z) + Delta_pred(z)`` for world-model
+    rollout predictions while leaving ``Phi_goal`` frozen and bit-for-bit untouched on
+    clean observation photos.
     """
 
     def __init__(
@@ -105,6 +126,7 @@ class UnifiedGoalHead(nn.Module):
         lambda_kp: float = 0.65,
         grid_size: int = 16,
         arch: str = "pasr",
+        base_arch: str = "residual",
         spatial_weights: torch.Tensor | None = None,
         mlp_scale: float = 0.15,
         conv_scale: float = 0.20,
@@ -117,11 +139,21 @@ class UnifiedGoalHead(nn.Module):
         self.grid_size = int(grid_size)
         self.num_patches = self.grid_size * self.grid_size
         self.arch = str(arch)
-        # Only activate the Spatial-Softmax keypoint branch when explicitly requested via lambda_kp > 0.
-        # In arch="residual" (the recommended default after our audit), we drop the keypoint tower
-        # completely so zero dead parameters are instantiated or evaluated during planning rollouts.
-        self.use_residual = self.arch in ("residual", "pasr")
-        self.lambda_kp = float(lambda_kp) if (self.arch == "pasr" and float(lambda_kp) > 0.0) else 0.0
+        self.base_arch = str(base_arch)
+        if self.arch not in ("linear", "residual", "pasr", "apra"):
+            raise ValueError(f"Unsupported arch '{self.arch}'; expected one of linear, residual, pasr, apra")
+        if self.arch == "apra" and self.base_arch not in ("residual", "linear"):
+            raise ValueError(f"APRA base_arch must be 'residual' or 'linear', got '{self.base_arch}'")
+
+        # Stage-1 observation backbone Phi_goal:
+        # - For arch='apra', follow base_arch ('residual' or 'linear') with lambda_kp = 0.0.
+        # - For arch='residual' or 'linear', omit the legacy keypoint tower completely.
+        if self.arch == "apra":
+            self.use_residual = self.base_arch == "residual"
+            self.lambda_kp = 0.0
+        else:
+            self.use_residual = self.arch in ("residual", "pasr")
+            self.lambda_kp = float(lambda_kp) if (self.arch == "pasr" and float(lambda_kp) > 0.0) else 0.0
         self.mlp_scale = float(mlp_scale)
         self.conv_scale = float(conv_scale)
 
@@ -166,6 +198,40 @@ class UnifiedGoalHead(nn.Module):
                 nn.GELU(),
                 nn.Conv2d(self.hidden_dim, self.num_keypoints, kernel_size=1),
             )
+
+        if self.arch == "apra":
+            # --- Stage-2 Asymmetric Predictor-Residual Adapter (APRA) bridge ---
+            # Parameter budget at D=384, r=32:
+            #   LayerNorm(384):            768
+            #   Linear(384 -> 32):      12,320
+            #   DWConv2d(32, k=3, g=32):   320
+            #   Linear(32 -> 32):        1,056
+            #   Total:                  14,464 params.
+            # Reads the full 384-D DINO patch grid directly (recovering predictor-blur /
+            # contact-shadow cues projected out by Phi_goal), applies local 3x3 spatial
+            # context to de-blur shifted object blobs, and adds a residual correction into
+            # the frozen Phi_goal metric space. Strictly zero-initialized at the output
+            # projection so step-0 embed_pred(z) == embed(z) bit-for-bit.
+            self.pred_norm = nn.LayerNorm(self.feature_dim)
+            self.pred_down = nn.Linear(self.feature_dim, self.rank)
+            self.pred_dwconv = nn.Conv2d(self.rank, self.rank, kernel_size=3, padding=1, groups=self.rank)
+            self.pred_up = nn.Linear(self.rank, self.rank)
+            nn.init.zeros_(self.pred_up.weight)
+            nn.init.zeros_(self.pred_up.bias)
+
+    def freeze_goal_backbone_(self) -> UnifiedGoalHead:
+        """Freeze every Stage-1 Phi_goal parameter and leave only APRA ``pred_*`` trainable.
+
+        Used during Stage-2 APRA training so that the observation metric Phi_goal stays
+        bit-for-bit invariant across every static photo audit and ACT evaluation.
+        """
+        for name, param in self.named_parameters():
+            param.requires_grad_(name.startswith("pred_"))
+        return self
+
+    def pred_parameters(self) -> list[nn.Parameter]:
+        """Return only the Stage-2 APRA ``pred_*`` parameters (empty for non-APRA arches)."""
+        return [p for name, p in self.named_parameters() if name.startswith("pred_")]
 
     def normalized_linear(self) -> torch.Tensor:
         """Return Frobenius-normalized linear matrix L (||L||_F = 1) for scale stability."""
@@ -221,13 +287,48 @@ class UnifiedGoalHead(nn.Module):
         return keypoints_flat, local, attention_maps
 
     def embed(self, features: torch.Tensor) -> torch.Tensor:
-        """Encode ``[..., P, D]`` features into a single Euclidean vector ``Phi(z)``."""
+        """Encode ``[..., P, D]`` observation features into ``Phi_goal(z)``.
+
+        Provenance rule: ``embed`` ALWAYS routes through the Stage-1 observation backbone
+        ``Phi_goal`` (never the APRA predictor bridge), ensuring static goal photos and
+        real simulator audit states remain bit-for-bit identical to Stage 1.
+        """
         kp_flat, local, _ = self.forward_branches(features)
         local_flat = local.flatten(start_dim=-2) * math.sqrt((1.0 - self.lambda_kp) / self.num_patches)
         if kp_flat is None or self.lambda_kp <= 0.0:
             return local_flat
         kp_scaled = kp_flat * math.sqrt(self.lambda_kp / (2.0 * self.num_keypoints))
         return torch.cat([kp_scaled, local_flat], dim=-1)
+
+    def embed_pred(self, features: torch.Tensor) -> torch.Tensor:
+        """Encode ``[..., P, D]`` world-model rollout features into ``Psi(z)``.
+
+        For non-APRA architectures, returns ``Phi_goal(z)`` directly.
+        For ``arch='apra'``, evaluates the Stage-1 backbone ``Phi_goal(z)`` plus the
+        asymmetric predictor-residual bridge ``Delta_pred(z)`` scaled by the exact same
+        ``sqrt(P * spatial_weights) * sqrt(1 / P)`` weighting as ``embed()``. Because
+        ``pred_up`` is zero-initialized, ``embed_pred(z) == embed(z)`` bit-for-bit at
+        Stage-2 initialization.
+        """
+        base = self.embed(features)
+        if self.arch != "apra":
+            return base
+
+        orig_shape = features.shape[:-2]
+        x = features.reshape(-1, self.num_patches, self.feature_dim).float()
+        batch = x.shape[0]
+
+        h = self.pred_down(self.pred_norm(x))  # [B, P, r]
+        h_grid = h.transpose(1, 2).reshape(batch, self.rank, self.grid_size, self.grid_size)
+        h_conv = F.gelu(self.pred_dwconv(h_grid)).reshape(batch, self.rank, self.num_patches).transpose(1, 2)
+        delta = self.pred_up(h_conv)  # [B, P, r]
+
+        # Match embed() spatial prior and 1 / sqrt(P) patch normalization identically.
+        patch_scale = torch.sqrt(self.num_patches * self.spatial_weights).view(1, self.num_patches, 1)
+        delta = delta * patch_scale
+        delta_flat = delta.flatten(start_dim=1) * math.sqrt(1.0 / self.num_patches)
+        delta_flat = delta_flat.reshape(*orig_shape, self.num_patches * self.rank)
+        return base + delta_flat
 
     @torch.inference_mode()
     def extract_keypoints(self, features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -241,13 +342,26 @@ class UnifiedGoalHead(nn.Module):
             attn.reshape(*orig, self.num_keypoints, self.grid_size, self.grid_size),
         )
 
-    def distance(self, candidate_features: torch.Tensor, goal_features: torch.Tensor) -> torch.Tensor:
-        """Squared Euclidean goal distance ``||Phi(cand) - Phi(goal)||^2``.
+    def distance(
+        self,
+        candidate_features: torch.Tensor,
+        goal_features: torch.Tensor,
+        use_pred_bridge: bool = False,
+    ) -> torch.Tensor:
+        """Squared Euclidean goal distance in ``Phi_goal``-space.
+
+        Provenance routing:
+        - Default (``use_pred_bridge=False``): ``||Phi_goal(cand) - Phi_goal(goal)||^2``
+          on both sides, preserving exact Stage-1 parity on static photo audits and
+          actual-endpoint (ACT) candidate banks.
+        - Diagnostic / rollout mode (``use_pred_bridge=True``):
+          ``||Psi(cand) - Phi_goal(goal)||^2`` with the APRA predictor bridge applied
+          ONLY on the candidate side and frozen ``Phi_goal`` on the clean goal side.
 
         Supports both single goals ``[P, D]`` and multi-goal banks ``[K, P, D]`` (which are
-        averaged in ``Phi``-space into a single prototype vector at zero extra rollout cost).
+        averaged in ``Phi_goal``-space into a single prototype vector at zero extra rollout cost).
         """
-        cand_emb = self.embed(candidate_features)  # [..., D_emb]
+        cand_emb = self.embed_pred(candidate_features) if use_pred_bridge else self.embed(candidate_features)
         if goal_features.ndim == 2:
             goal_emb = self.embed(goal_features.unsqueeze(0)).squeeze(0)
         elif goal_features.ndim == 3:
@@ -266,28 +380,32 @@ class UnifiedGoalHead(nn.Module):
         goal_features: torch.Tensor,
         step_weights: Sequence[float] | None = None,
     ) -> torch.Tensor:
-        """Drop-in planner scorer for terminal ``[N, P, D]`` or dense-horizon ``[H, N, P, D]`` rollouts."""
+        """Drop-in planner scorer for terminal ``[N, P, D]`` or dense-horizon ``[H, N, P, D]`` rollouts.
+
+        Provenance routing: ALWAYS encodes predicted rollout latents through ``Psi = embed_pred``
+        and clean goal photo(s) through ``Phi_goal = embed``.
+        """
         if rollout_visuals.ndim == 3:
-            return self.distance(rollout_visuals, goal_features)
+            return self.distance(rollout_visuals, goal_features, use_pred_bridge=True)
         if rollout_visuals.ndim != 4:
             raise ValueError(f"rollout_visuals must be [N, P, D] or [H, N, P, D], got {tuple(rollout_visuals.shape)}")
 
         horizon = rollout_visuals.shape[0]
         if step_weights is None:
-            return self.distance(rollout_visuals[-1], goal_features)
+            return self.distance(rollout_visuals[-1], goal_features, use_pred_bridge=True)
 
         weights = torch.as_tensor(step_weights, dtype=torch.float32, device=rollout_visuals.device)
         weights = weights / weights.sum().clamp_min(1e-12)
         if weights.shape != (horizon,):
             raise ValueError(f"step_weights length {len(weights)} does not match horizon {horizon}")
 
-        # Embed goal prototype once, then score all H rollout steps in one vectorized batch.
+        # Embed goal prototype once via Phi_goal, then score all H predicted rollout steps via Psi.
         goal_emb = (
             self.embed(goal_features.unsqueeze(0)).squeeze(0)
             if goal_features.ndim == 2
             else self.embed(goal_features).mean(dim=0)
         )
-        step_embs = self.embed(rollout_visuals)  # [H, N, D_emb]
+        step_embs = self.embed_pred(rollout_visuals)  # [H, N, D_emb]
         step_dists = (step_embs - goal_emb.view(1, 1, -1)).square().sum(dim=-1)  # [H, N]
         return (weights.view(horizon, 1) * step_dists).sum(dim=0)
 
@@ -301,6 +419,7 @@ class UnifiedGoalHead(nn.Module):
     def config_dict(self) -> dict:
         return {
             "arch": self.arch,
+            "base_arch": self.base_arch,
             "feature_dim": self.feature_dim,
             "rank": self.rank,
             "num_keypoints": self.num_keypoints,
@@ -418,6 +537,119 @@ def unified_goal_loss(
     return total, metrics
 
 
+def apra_stage2_loss(
+    head: UnifiedGoalHead,
+    z_src: torch.Tensor,
+    g1: torch.Tensor,
+    g2: torch.Tensor,
+    *,
+    stage2_loss: str = "both",
+    tau: float = 0.08,
+    mu_inv: float = 1.0,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute the two-term Stage-2 APRA objective aligning ``Psi(z_src)`` to frozen ``Phi_bar``.
+
+    Why these exact two terms (and nothing else):
+    - Target prototype ``phi_bar = 0.5 * (Phi_goal(g1) + Phi_goal(g2))`` is computed with
+      ``torch.no_grad()`` under the frozen Stage-1 observation backbone ``Phi_goal``, averaging
+      two relocated-hand goal photos of the exact final object pose to suppress residual hand
+      variance on the target side.
+    - ``loss_inv = mean(||Psi(z_src_i) - phi_bar_i||^2)`` directly pulls predicted rollout
+      embeddings toward the true object pose in ``Phi_goal``-space.
+    - ``loss_xnce`` (symmetric InfoNCE over pairwise squared distances ``-||Psi_i - phi_bar_j||^2 / tau``)
+      prevents pure-MSE regression-to-the-mean shrinkage (which would otherwise contract the
+      OLS slope ``<psi - mu_psi, phi_bar - mu_phi> / ||phi_bar - mu_phi||^2`` below 1.0 and
+      flatten the MPC cost basin).
+
+    Args:
+        head: APRA-configured ``UnifiedGoalHead`` (Stage-1 backbone frozen).
+        z_src: Source rollout features ``[B, P, D]`` (typically 75% ``z_pred``, 25% ``z_act``).
+        g1: Clean relocated-hand goal view 1 ``[B, P, D]`` for each rollout endpoint.
+        g2: Clean relocated-hand goal view 2 ``[B, P, D]`` for each rollout endpoint.
+        stage2_loss: One of ``'both'`` (``loss_xnce + mu_inv * loss_inv``),
+            ``'mse'`` (``mu_inv * loss_inv``), or ``'xnce'`` (``loss_xnce``).
+        tau: InfoNCE temperature (matches Stage-1 default ``0.08``).
+        mu_inv: Weight on ``loss_inv`` when ``stage2_loss`` is ``'both'`` or ``'mse'``.
+    """
+    if stage2_loss not in ("both", "mse", "xnce"):
+        raise ValueError(f"stage2_loss must be one of 'both', 'mse', 'xnce', got '{stage2_loss}'")
+
+    with torch.no_grad():
+        phi_bar = 0.5 * (head.embed(g1) + head.embed(g2))  # [B, D_emb], frozen Phi_goal target
+
+    psi = head.embed_pred(z_src)  # [B, D_emb]
+
+    # Pairwise squared Euclidean distance matrix D[i, j] = ||Psi(z_src_i) - phi_bar_j||^2.
+    psi_sq = psi.square().sum(dim=-1, keepdim=True)
+    phi_sq = phi_bar.square().sum(dim=-1, keepdim=True).transpose(0, 1)
+    dist_matrix = (psi_sq + phi_sq - 2.0 * psi.matmul(phi_bar.transpose(0, 1))).clamp_min(0.0)
+
+    batch = psi.shape[0]
+    labels = torch.arange(batch, device=psi.device)
+    loss_inv = torch.diagonal(dist_matrix).mean()
+    loss_xnce = 0.5 * (
+        F.cross_entropy(-dist_matrix / tau, labels)
+        + F.cross_entropy(-dist_matrix.transpose(0, 1) / tau, labels)
+    )
+
+    if stage2_loss == "both":
+        total = loss_xnce + mu_inv * loss_inv
+    elif stage2_loss == "mse":
+        total = mu_inv * loss_inv
+    else:
+        total = loss_xnce
+
+    metrics = {
+        "loss_total": float(total.detach()),
+        "loss_xnce": float(loss_xnce.detach()),
+        "loss_inv": float(loss_inv.detach()),
+    }
+    return total, metrics
+
+
+def init_apra_from_stage1(stage1_head: UnifiedGoalHead) -> UnifiedGoalHead:
+    """Wrap a trained Stage-1 ``residual`` or ``linear`` head into a zero-init ``arch='apra'`` head.
+
+    Copies every Stage-1 observation weight and buffer (including ``spatial_weights``)
+    verbatim into the new APRA module while leaving the 14,464-param ``pred_*`` bridge
+    at its strict zero-output initialization so ``embed_pred(z) == embed(z)`` bit-for-bit.
+    """
+    if stage1_head.lambda_kp > 0.0:
+        raise ValueError(
+            "init_apra_from_stage1 requires a Stage-1 backbone with lambda_kp == 0.0 "
+            f"(arch='residual' or 'linear'), got arch='{stage1_head.arch}', lambda_kp={stage1_head.lambda_kp}"
+        )
+    if stage1_head.arch == "apra":
+        base_arch = stage1_head.base_arch
+    elif stage1_head.arch == "linear":
+        base_arch = "linear"
+    else:
+        # Both 'residual' and legacy 'pasr' with lambda_kp=0 use the residual observation backbone.
+        base_arch = "residual"
+
+    apra_head = UnifiedGoalHead(
+        feature_dim=stage1_head.feature_dim,
+        rank=stage1_head.rank,
+        num_keypoints=stage1_head.num_keypoints,
+        hidden_dim=stage1_head.hidden_dim,
+        lambda_kp=0.0,
+        grid_size=stage1_head.grid_size,
+        arch="apra",
+        base_arch=base_arch,
+        spatial_weights=stage1_head.spatial_weights.detach().clone(),
+        mlp_scale=stage1_head.mlp_scale,
+        conv_scale=stage1_head.conv_scale,
+    )
+    # Load ONLY Stage-1 observation parameters & buffers (never overwrite fresh zero-init pred_*).
+    stage1_state = {
+        k: v.detach().clone()
+        for k, v in stage1_head.state_dict().items()
+        if not k.startswith("pred_") and not k.startswith("kp_")
+    }
+    apra_head.load_state_dict(stage1_state, strict=False)
+    return apra_head
+
+
 def save_unified_head(path: str | Path, head: UnifiedGoalHead, metadata: dict | None = None) -> None:
     """Save a UnifiedGoalHead checkpoint with config, state_dict, and metadata."""
     target = Path(path)
@@ -439,6 +671,8 @@ def load_unified_head(path: str | Path, device: str | torch.device = "cpu") -> t
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(payload, dict) and payload.get("kind") == "unified_goal_head":
         cfg = dict(payload["config"])
+        # Backwards-compatible default for checkpoints saved before base_arch was introduced.
+        cfg.setdefault("base_arch", "linear" if cfg.get("arch") == "linear" else "residual")
         head = UnifiedGoalHead(**cfg)
         # strict=False seamlessly loads older arch='pasr', lambda_kp=0.0 checkpoints that stored unused kp_* weights.
         head.load_state_dict(payload["state_dict"], strict=False)
@@ -453,6 +687,7 @@ def load_unified_head(path: str | Path, device: str | torch.device = "cpu") -> t
         feature_dim=int(L.shape[1]),
         rank=int(L.shape[0]),
         arch="linear",
+        base_arch="linear",
         lambda_kp=0.0,
         spatial_weights=spatial_weights,
     )

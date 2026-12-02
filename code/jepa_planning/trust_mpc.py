@@ -392,7 +392,19 @@ def trust_mpc_plan(
     if certify_barrier_split and samples_per_iter < 3:
         raise ValueError("certify_barrier_split requires samples_per_iter >= 3")
 
-    goal_prototype = _reduce_goal_prototype(goal_features, model.device)[0]
+    # Nonlinear K-goal bank fix:
+    # - For a linear head L, averaging raw features commutes with projection:
+    #   L(mean_k g_k) == mean_k L(g_k), so collapsing [K, P, D] -> [P, D] once is exact.
+    # - For a nonlinear module scorer (UnifiedGoalHead with residual/PASR/APRA layers),
+    #   Phi(mean_k g_k) != mean_k Phi(g_k): averaging raw DINO patches smears distractor
+    #   robot/pusher arms before the nonlinear encoder instead of cancelling hand noise in
+    #   Phi-space. Pass [K, P, D] verbatim so head.rollout_costs computes mean_k Phi(g_k).
+    if hasattr(head, "rollout_costs"):
+        if goal_features.ndim not in (2, 3) or min(goal_features.shape) == 0:
+            raise ValueError("goal_features must be non-empty with shape [P, D] or [K, P, D]")
+        goal_prototype = goal_features.to(device=model.device, dtype=torch.float32)
+    else:
+        goal_prototype = _reduce_goal_prototype(goal_features, model.device)[0]
 
     visual = torch.from_numpy(observation["visual"]).permute(2, 0, 1)[None, None]
     proprio = torch.from_numpy(np.asarray(observation["proprio"], dtype=np.float32))[None, None]
