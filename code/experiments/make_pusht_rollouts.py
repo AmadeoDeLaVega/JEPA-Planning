@@ -35,6 +35,7 @@ from jepa_planning.pusht_multi_goal import (  # noqa: E402
     sample_action_chunks,
     sample_initial_state,
 )
+from jepa_planning.trust_mpc import zero_displacement_chunk  # noqa: E402
 
 
 def make_pusht_env():
@@ -71,6 +72,11 @@ def main() -> None:
     parser.add_argument("--num-rollouts", type=int, default=512)
     parser.add_argument("--seed", type=int, default=202612)
     parser.add_argument("--device", default="mps")
+    parser.add_argument(
+        "--multi-regime",
+        action="store_true",
+        help="50% controlled 4-18px contact pushes, 35% gentle micro-nudges/free-space, 15% hold",
+    )
     parser.add_argument("--output", type=Path, default=ROOT / "results/pusht_pred_rollouts/train.pt")
     args = parser.parse_args()
 
@@ -86,10 +92,22 @@ def main() -> None:
     horizon = int(cfg["target"]["horizon"])
     cpc = int(cfg["target"]["controls_per_chunk"])
     clip = float(cfg["target"]["action_clip"])
+    hold_chunk = zero_displacement_chunk(act_mean, act_std, cpc, clip).reshape(cpc, 2)
     device = torch.device(model.device)
 
-    z_pred_list, z_act_list, g1_list, g2_list = [], [], [], []
+    z_pred_list, z_act_list, g1_list, g2_list, pose_list = [], [], [], [], []
+    regime_counts = {"push": 0, "micro": 0, "hold": 0}
     t0 = perf_counter()
+
+    def _roll_sim(start_state: np.ndarray, seq: np.ndarray) -> tuple[np.ndarray, dict, float]:
+        env.reset_to_state = start_state
+        env.reset()
+        last_obs = None
+        for norm_act in seq.reshape(-1, 2):
+            last_obs, _, _, info = env.step(norm_act * act_std + act_mean)
+        end_pose = np.asarray(info["state"][2:5], dtype=np.float32)
+        move = float(np.linalg.norm(end_pose[:2] - start_state[2:4]))
+        return end_pose, pack_pusht_obs(last_obs), move
 
     try:
         for i in range(args.num_rollouts):
@@ -99,25 +117,58 @@ def main() -> None:
             start_obs = pack_pusht_obs(raw_start_obs)
             encoded_start = model.encode(start_obs)
 
-            # Pick a non-trivial 2-chunk push from 16 random candidate chunks.
-            chunks = sample_action_chunks(rng, 16, horizon, cpc, clip)
-            best_chunk = None
-            best_move = -1.0
-            best_end_pose = None
-            best_act_obs = None
-            for seq in chunks:
-                env.reset_to_state = initial
-                env.reset()
-                last_obs = None
-                for norm_act in seq.reshape(-1, 2):
-                    last_obs, _, _, info = env.step(norm_act * act_std + act_mean)
-                end_pose = np.asarray(info["state"][2:5], dtype=np.float32)
-                move = float(np.linalg.norm(end_pose[:2] - initial[2:4]))
-                if move > best_move:
-                    best_move = move
-                    best_chunk = seq
-                    best_end_pose = end_pose
-                    best_act_obs = pack_pusht_obs(last_obs)
+            if args.multi_regime:
+                draw = float(rng.random())
+                if draw < 0.15:
+                    # 15% zero-displacement hold equilibrium (calibrates stay-gate baseline).
+                    best_chunk = np.tile(hold_chunk[None, :, :], (horizon, 1, 1)).astype(np.float32)
+                    best_end_pose, best_act_obs, _ = _roll_sim(initial, best_chunk)
+                    regime_counts["hold"] += 1
+                elif draw < 0.50:
+                    # 35% gentle micro-nudges & free-space agent motion (0..6 px T-shift).
+                    cand = np.clip(
+                        hold_chunk[None, None, :, :] + rng.normal(scale=0.35, size=(4, horizon, cpc, 2)),
+                        -clip,
+                        clip,
+                    ).astype(np.float32)
+                    chosen_seq = cand[0]
+                    best_end_pose, best_act_obs, best_move = _roll_sim(initial, chosen_seq)
+                    for seq in cand[1:]:
+                        ep, ao, mv = _roll_sim(initial, seq)
+                        if mv <= 6.0 and (best_move > 6.0 or mv > best_move):
+                            chosen_seq, best_end_pose, best_act_obs, best_move = seq, ep, ao, mv
+                    best_chunk = chosen_seq
+                    regime_counts["micro"] += 1
+                else:
+                    # 50% controlled contact pushes (median 4..18 px move, avoiding argmax grazing chaos).
+                    chunks = sample_action_chunks(rng, 12, horizon, cpc, clip)
+                    results = []
+                    for seq in chunks:
+                        ep, ao, mv = _roll_sim(initial, seq)
+                        results.append((mv, seq, ep, ao))
+                    in_band = [r for r in results if 4.0 <= r[0] <= 18.0]
+                    if in_band:
+                        pick = in_band[int(rng.integers(len(in_band)))]
+                    else:
+                        # Closest movement to 10 px target rather than violent max-displacement outlier.
+                        pick = min(results, key=lambda r: abs(r[0] - 10.0))
+                    _, best_chunk, best_end_pose, best_act_obs = pick
+                    regime_counts["push"] += 1
+            else:
+                # Legacy max-displacement sampling (kept for backward compatibility / ablation).
+                chunks = sample_action_chunks(rng, 16, horizon, cpc, clip)
+                best_chunk = None
+                best_move = -1.0
+                best_end_pose = None
+                best_act_obs = None
+                for seq in chunks:
+                    ep, ao, mv = _roll_sim(initial, seq)
+                    if mv > best_move:
+                        best_move = mv
+                        best_chunk = seq
+                        best_end_pose = ep
+                        best_act_obs = ao
+                regime_counts["push"] += 1
 
             # 1) Frozen world-model predicted endpoint z_pred [256, 384] fp16.
             action_tensor = torch.from_numpy(best_chunk).reshape(horizon, 1, cpc * 2).to(device=device, dtype=torch.float32)
@@ -146,6 +197,7 @@ def main() -> None:
             z_act_list.append(enc3[0])
             g1_list.append(enc3[1])
             g2_list.append(enc3[2])
+            pose_list.append(best_end_pose)
 
             if (i + 1) % 128 == 0:
                 print(f"[pusht_pred_rollouts] {i + 1}/{args.num_rollouts} ({len(z_pred_list)} accepted, {perf_counter() - t0:.1f}s)")
@@ -157,10 +209,21 @@ def main() -> None:
         [torch.stack(z_pred_list), torch.stack(z_act_list), torch.stack(g1_list), torch.stack(g2_list)],
         dim=1,
     )
-    torch.save({"views": views, "view_names": ["z_pred", "z_act", "g_clean1", "g_clean2"]}, args.output)
+    torch.save(
+        {
+            "views": views,
+            "view_names": ["z_pred", "z_act", "g_clean1", "g_clean2"],
+            "object_pose": torch.tensor(np.stack(pose_list), dtype=torch.float32),
+            "multi_regime": bool(args.multi_regime),
+            "regime_counts": regime_counts,
+        },
+        args.output,
+    )
     summary = {
         "num_groups": int(views.shape[0]),
         "shape": list(views.shape),
+        "multi_regime": bool(args.multi_regime),
+        "regime_counts": regime_counts,
         "seconds": round(perf_counter() - t0, 2),
         "size_mb": round(args.output.stat().st_size / (1024 * 1024), 2),
     }
