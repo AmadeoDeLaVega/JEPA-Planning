@@ -736,7 +736,8 @@ def export_cost_surfaces(
         ("plain_mse", "Plain Patch MSE", None),
         ("linear_infonce", "Linear InfoNCE", pusht_heads_dir / "pusht_linear_infonce_B1024.pt"),
         ("linear_vicreg", "Linear VICReg", pusht_heads_dir / "pusht_linear_vicreg_B1024.pt"),
-        ("resid_pred", "Residual Head (Pred-Aligned)", pusht_heads_dir / "pusht_resid_nokp_pred_B1024.pt"),
+        ("resid_pred_old_argmax", "Residual Pred (Old Argmax Bank)", pusht_heads_dir / "pusht_resid_nokp_pred_B1024.pt"),
+        ("resid_pred_v2", "Residual Pred v2 (50/35/15 Multi-Regime)", pusht_heads_dir / "pusht_resid_pred_v2_307.pt"),
     ]
     found_pt_apra = _find_optional_apra_ckpt(pusht_heads_dir, "pusht", pusht_apra_ckpt)
     if found_pt_apra is not None:
@@ -907,10 +908,13 @@ def export_manifold_pca3d(
     g_c1_f = views[sl, idx_c1]
     g_c2_f = views[sl, idx_c2]
 
+    # Strictly held-out joint model (trained on rows 0..306 only, evaluated on 307..383).
+    joint_heldout = mw_heads_dir / "mw_v3_sym_resid_pred_307.pt"
+    joint_ckpt = joint_heldout if joint_heldout.exists() else (mw_heads_dir / "mw_v3_resid_pred_B1024_s0.pt")
     specs: list[tuple[str, str, Path | None]] = [
         ("plain_mse", "Plain Patch MSE", None),
         ("resid_static", "Residual Head (Static Only)", mw_heads_dir / "mw_v3_resid_static_B1024.pt"),
-        ("resid_pred", "Residual Head (Pred-Aligned)", mw_heads_dir / "mw_v3_resid_pred_B1024_s0.pt"),
+        ("resid_pred", "Joint Residual Pred (Held-Out 307..383)", joint_ckpt),
     ]
     found_apra = _find_optional_apra_ckpt(mw_heads_dir, "mw", mw_apra_ckpt)
     if found_apra is not None:
