@@ -96,6 +96,50 @@ def move_hand_keep_puck(env, offset: np.ndarray, steps: int = 50) -> None:
     u.set_state(qpos, qvel)
 
 
+def hide_goal_marker(env) -> None:
+    """Make Meta-World's green goal-site sphere transparent so visual models cannot shortcut on it."""
+    u = env.unwrapped
+    site_id = mujoco.mj_name2id(u.model, mujoco.mjtObj.mjOBJ_SITE, "goal")
+    if site_id >= 0:
+        u.model.site_rgba[site_id, 3] = 0.0
+
+
+def move_hand_to_xy_keep_puck(
+    env,
+    target_xy: np.ndarray,
+    z: float | None = None,
+    steps: int = 50,
+) -> None:
+    """Move the Sawyer mocap target directly to ``(target_xy[0], target_xy[1], z)`` without moving the puck.
+
+    Unlike ``move_hand_keep_puck``, which adds a relative offset onto the current
+    ``mocap_pos`` (and inherits ~7-9 cm kinematic saturation lag accumulated during
+    expert pushing), setting the absolute mocap coordinate lets the gripper reliably
+    reach the full tabletop workspace ``y in [0.58, 0.86] m``.
+
+    Note on z-height: the mocap body frame sits ~4.5 cm above the fingertip ``tcp_center``,
+    so we default to ``body("hand").xpos[2]`` (clipped to ``[0.06, 0.25]``) rather than
+    fingertip height, preventing the fingers from jamming into the table surface.
+    """
+    u = env.unwrapped
+    puck = puck_pose(env)
+    # Use the hand body's actual z height (not fingertip tcp_center) so fingers stay ~2 cm above the table.
+    target_z = float(u.data.body("hand").xpos[2]) if z is None else float(z)
+    target_z = float(np.clip(target_z, 0.06, 0.25))
+    target = np.array([float(target_xy[0]), float(target_xy[1]), target_z], dtype=np.float64)
+
+    for _ in range(steps):
+        u.data.mocap_pos[0] = target
+        u.data.mocap_quat[0] = [1, 0, 1, 0]
+        u.do_simulation([-1, 1], u.frame_skip)
+
+    # Restore exact puck pose and zero its velocity so only the robot arm moved.
+    qpos, qvel = u.data.qpos.copy(), u.data.qvel.copy()
+    qpos[PUCK_QPOS] = puck
+    qvel[9:15] = 0
+    u.set_state(qpos, qvel)
+
+
 def observe(env) -> dict[str, torch.Tensor]:
     """World-model input: visual [1, 1, 3, 224, 224] uint8 and proprio [1, 1, 4] (obs[:4])."""
     frame = env.render().copy()
