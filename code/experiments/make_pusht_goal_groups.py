@@ -50,6 +50,13 @@ def make_environment():
     return env
 
 
+def image_arrays(columns: dict) -> dict:
+    """Stack accepted photos in slot order and use the encoder's float32 state dtype."""
+    arrays = {key: np.stack(value) for key, value in columns.items()}
+    arrays["proprio"] = arrays["proprio"].astype(np.float32)  # the encoder expects float32 proprio
+    return arrays
+
+
 def main() -> None:
     """Render one split's goal groups (and sensitivity photos) and write images + metadata."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -111,8 +118,7 @@ def main() -> None:
         env.close()
     elapsed = perf_counter() - started
 
-    arrays = {key: np.stack(value) for key, value in columns.items()}
-    arrays["proprio"] = arrays["proprio"].astype(np.float32)  # the encoder expects float32 proprio
+    arrays = image_arrays(columns)
     output.mkdir(parents=True)
     np.savez(output / "images.npz", target_poses=np.stack(targets), **arrays)
     if sensitivity["visual"]:

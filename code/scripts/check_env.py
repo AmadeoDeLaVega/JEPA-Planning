@@ -15,17 +15,29 @@ EXPECTED_BASE = (ROOT / ".tools/python/cpython-3.10.19-linux-x86_64-gnu").resolv
 os.environ.setdefault("TORCH_HOME", str(ROOT / ".tools/torch"))
 os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".tools/matplotlib"))
 
-import decord  # noqa: E402
-import gym  # noqa: E402
-import numpy  # noqa: E402
-import pygame  # noqa: E402
-import pymunk  # noqa: E402
-import scipy  # noqa: E402
-import torch  # noqa: E402
-import yaml  # noqa: E402
+
+def missing_paths(root: Path) -> list[Path]:
+    """List absent inputs for the shared PushT and Meta-World installation."""
+    required = [
+        root / "requirements/project.lock",
+        root / "checkpoints/dino_wm_pusht.pth.tar",
+        root / "checkpoints/dino_wm_metaworld.pth.tar",
+        root / "third_party/jepa-wms",
+    ]
+    return [path for path in required if not path.exists()]
 
 
 def main() -> None:
+    """Import runtime dependencies and report paths, versions and isolation failures."""
+    import decord
+    import gym
+    import numpy
+    import pygame
+    import pymunk
+    import scipy
+    import torch
+    import yaml
+
     prefix = Path(sys.prefix).resolve()
     base_prefix = Path(sys.base_prefix).resolve()
     executable = Path(sys.executable).resolve()
@@ -40,13 +52,7 @@ def main() -> None:
         errors.append(f"torch is {torch.__version__}, expected 2.7.0+cu126")
     if Path(torch.hub.get_dir()).resolve() != (ROOT / ".tools/torch/hub").resolve():
         errors.append(f"torch hub cache escaped project: {torch.hub.get_dir()}")
-    required = [
-        ROOT / "requirements/project.lock",
-        ROOT / "checkpoints/dino_wm_pusht.pth.tar",
-        ROOT / "checkpoints/dino_wm_metaworld.pth.tar",
-        ROOT / "third_party/jepa-wms",
-    ]
-    errors.extend(f"missing required path: {path}" for path in required if not path.exists())
+    errors.extend(f"missing required path: {path}" for path in missing_paths(ROOT))
     result = {
         "ok": not errors,
         "project_root": str(ROOT),

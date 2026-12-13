@@ -39,6 +39,14 @@ from jepa_planning import goal_groups as gg  # noqa: E402
 from jepa_planning.metaworld_planning import render_puck_sensitivity_pairs  # noqa: E402
 
 
+def image_arrays(columns: dict) -> dict:
+    """Stack accepted photos in slot order and use the encoder's float32 state dtype."""
+    arrays = {key: np.stack(value) for key, value in columns.items()}
+    arrays["proprio"] = arrays["proprio"].astype(np.float32)
+    arrays["visual"] = arrays["frames"]  # alias for encode_goal_groups.py compatibility
+    return arrays
+
+
 def main() -> None:
     """Generate one split's Meta-World goal groups and write images + metadata."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -106,9 +114,7 @@ def main() -> None:
         env.close()
     elapsed = perf_counter() - started
 
-    arrays = {key: np.stack(value) for key, value in columns.items()}
-    arrays["proprio"] = arrays["proprio"].astype(np.float32)
-    arrays["visual"] = arrays["frames"]  # alias for encode_goal_groups.py compatibility
+    arrays = image_arrays(columns)
     output.mkdir(parents=True)
     np.savez(output / "images.npz", **arrays)
     if sensitivity["visual"]:

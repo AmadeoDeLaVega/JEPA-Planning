@@ -72,6 +72,7 @@ def dot(ax, x, y, lo, hi, color, horizontal=True) -> None:
 
 
 def closed_loop(results: Path, out: Path) -> None:
+    """Compare rank-32 allocations with plain MSE using task-level error intervals."""
     episodes = sorted((results / "pusht_head_closed_loop/test/episodes").glob("*.csv"))
     frame = pd.concat([pd.read_csv(p) for p in episodes])
     mse = task_ci(frame[frame.method == "plain_mse"], "final_position_error")
@@ -111,6 +112,7 @@ def closed_loop(results: Path, out: Path) -> None:
 
 
 def bank_regret(results: Path, out: Path) -> None:
+    """Plot fixed-bank regret separately for actual and predicted endpoints."""
     records = pd.read_csv(results / "pusht_head_bank/test/records.csv", low_memory=False)
     methods = ["plain_mse", "linear_head", "coordinate_subset", "random_projection", "linear_head_shuffled"]
     fig, ax = plt.subplots(figsize=(7.2, 3.9))
@@ -139,6 +141,7 @@ def bank_regret(results: Path, out: Path) -> None:
 
 
 def sensitivity(results: Path, out: Path) -> None:
+    """Compare changes in feature distance under translation and rotation of the T."""
     test = pd.read_csv(results / "pusht_linear_head_mac/test_eval/test.csv")
     series = [("linear_head", 32, BLUE), ("linear_head_shuffled", 32, AQUA),
               ("random_projection", 32, YELLOW), ("plain_mse", 384, ORANGE)]
@@ -172,6 +175,7 @@ def sensitivity(results: Path, out: Path) -> None:
 
 
 def rank_sweep(results: Path, out: Path) -> None:
+    """Plot predicted-endpoint regret against projection rank for learned and random heads."""
     records = pd.read_csv(results / "pusht_head_bank/test/records.csv", low_memory=False)
     pred = records[records.source == "predicted"]
     mse = task_ci(pred[pred.method == "plain_mse"], "regret")

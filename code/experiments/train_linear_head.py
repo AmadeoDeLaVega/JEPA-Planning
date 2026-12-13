@@ -86,7 +86,10 @@ def evaluate(head: torch.Tensor, val: dict) -> dict:
         # Reference = the group's first photo (same agent as the moved-object photos),
         # so only the T differs between the two photos of each pair.
         first = {g: np.flatnonzero(val["groups"] == g)[0] for g in np.unique(val["groups"])}
-        usable = np.array([g in first for g in sens["group"]])
+        usable = np.array([g in first for g in sens["group"]], dtype=bool)
+        if not usable.any():
+            # A filtered split can lose every reference for the perturbation set.
+            return metrics
         reference = val["features"][torch.as_tensor([first[g] for g in sens["group"][usable]])]
         ratios = lh.sensitivity_ratios(reference, sens["features"][torch.from_numpy(usable)], head,
                                        metrics["within_median"])

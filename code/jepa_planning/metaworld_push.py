@@ -6,23 +6,22 @@ released DINO-WM checkpoint was trained on (corner2 camera, 224x224).
 
 from __future__ import annotations
 
-import mujoco
 import numpy as np
 import torch
-from metaworld.policies import SawyerPushV3Policy
-from omegaconf import OmegaConf
-
-from evals.simu_env_planning.envs.metaworld import make_env
 
 # Env steps per world-model action (frameskip in the checkpoint's data config).
 FRAMESKIP = 5
 # The puck is a free joint: qpos[9:12] is its position, qpos[12:16] its rotation.
 PUCK_QPOS = slice(9, 16)
-# Full MuJoCo integration state, so replaying actions from a snapshot is deterministic.
-SIM_STATE = mujoco.mjtState.mjSTATE_INTEGRATION
 
 
 def make_push_env():
+    """Build a 224 px Push environment without the upstream time-limit wrapper."""
+    # Load simulator dependencies only when needed so saved observations can be
+    # processed on machines without MuJoCo or a rendering backend.
+    from omegaconf import OmegaConf
+    from evals.simu_env_planning.envs.metaworld import make_env
+
     cfg = OmegaConf.create(
         {
             "meta": {"seed": 0},
@@ -48,6 +47,8 @@ def reset_task(env, seed: int) -> np.ndarray:
 
 def run_expert(env, obs: np.ndarray, steps: int) -> tuple[np.ndarray, list[np.ndarray]]:
     """Run Meta-World's scripted push policy; return the last obs and its actions."""
+    from metaworld.policies import SawyerPushV3Policy
+
     policy = SawyerPushV3Policy()
     actions = []
     for _ in range(steps):
@@ -58,21 +59,30 @@ def run_expert(env, obs: np.ndarray, steps: int) -> tuple[np.ndarray, list[np.nd
 
 
 def snapshot(env) -> dict:
+    """Copy integration state, observation history and step count for deterministic replay."""
+    import mujoco
+
+    state = mujoco.mjtState.mjSTATE_INTEGRATION
     u = env.unwrapped
-    sim = np.empty(mujoco.mj_stateSize(u.model, SIM_STATE))
-    mujoco.mj_getState(u.model, u.data, sim, SIM_STATE)
+    sim = np.empty(mujoco.mj_stateSize(u.model, state))
+    mujoco.mj_getState(u.model, u.data, sim, state)
     return {"sim": sim, "prev_obs": u._prev_obs.copy(), "steps": u.curr_path_length}
 
 
 def restore(env, snap: dict) -> None:
+    """Restore a snapshot and refresh derived positions without advancing time."""
+    import mujoco
+
+    state = mujoco.mjtState.mjSTATE_INTEGRATION
     u = env.unwrapped
-    mujoco.mj_setState(u.model, u.data, snap["sim"], SIM_STATE)
+    mujoco.mj_setState(u.model, u.data, snap["sim"], state)
     mujoco.mj_forward(u.model, u.data)
     u._prev_obs = snap["prev_obs"].copy()
     u.curr_path_length = snap["steps"]
 
 
 def puck_pose(env) -> np.ndarray:
+    """Copy the puck's position and quaternion before the next simulation step."""
     return env.unwrapped.data.qpos[PUCK_QPOS].copy()
 
 
@@ -98,6 +108,8 @@ def move_hand_keep_puck(env, offset: np.ndarray, steps: int = 50) -> None:
 
 def hide_goal_marker(env) -> None:
     """Make Meta-World's green goal-site sphere transparent so visual models cannot shortcut on it."""
+    import mujoco
+
     u = env.unwrapped
     site_id = mujoco.mj_name2id(u.model, mujoco.mjtObj.mjOBJ_SITE, "goal")
     if site_id >= 0:

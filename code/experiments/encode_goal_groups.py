@@ -29,6 +29,10 @@ from jepa_planning import ROOT  # noqa: E402
 @torch.inference_mode()
 def encode(model, visual: np.ndarray, proprio: np.ndarray, batch_size: int) -> torch.Tensor:
     """Frames [n, H, W, 3] uint8 -> fp16 CPU features [n, P, D] (last encoded time step)."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    if not len(visual) or len(visual) != len(proprio):
+        raise ValueError("expected a nonempty batch with one proprio vector per frame")
     out = []
     for start in range(0, len(visual), batch_size):
         frames = torch.from_numpy(visual[start : start + batch_size]).permute(0, 3, 1, 2)[:, None]

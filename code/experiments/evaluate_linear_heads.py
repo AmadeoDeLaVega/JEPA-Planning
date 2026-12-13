@@ -31,6 +31,16 @@ from jepa_planning import linear_head as lh  # noqa: E402
 from train_linear_head import evaluate, load_groups, write_csv  # noqa: E402
 
 
+def score_catalog(catalog, test: dict) -> list[dict]:
+    """Score each fixed head on the same held-out data, retaining its identifying fields."""
+    rows = []
+    for index, (info, head) in enumerate(catalog):
+        rows.append({**info, **evaluate(head, test)})
+        if index % 50 == 0:
+            print(f"{index}/{len(catalog)} {info['head']}", flush=True)
+    return rows
+
+
 def main() -> None:
     """Score all saved heads and controls on the test groups and write ``test.csv``."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -47,11 +57,7 @@ def main() -> None:
     # Plain MSE, every saved head (all ranks, allocations, resamples, shuffled) and the
     # random / coordinate-subset controls. Nothing is refitted or retuned on test.
     catalog = lh.head_catalog(args.runs, dim=test["features"].shape[-1])
-    rows = []
-    for index, (info, head) in enumerate(catalog):
-        rows.append({**info, **evaluate(head, test)})
-        if index % 50 == 0:
-            print(f"{index}/{len(catalog)} {info['head']}", flush=True)
+    rows = score_catalog(catalog, test)
     args.output.mkdir(parents=True)
     write_csv(args.output / "test.csv", rows)
     metadata = {

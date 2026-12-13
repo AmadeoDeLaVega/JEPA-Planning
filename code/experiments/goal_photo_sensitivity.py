@@ -84,7 +84,27 @@ def goal_photos(env, goal_snap: dict, rng: np.random.Generator):
             return photos, float(np.linalg.norm(hands[0] - hands[1]))
 
 
+def compare_photos(features: torch.Tensor, goals: torch.Tensor, error_cm: np.ndarray,
+                   success: list) -> dict:
+    """Compare two goal choices against the same bank of physical endpoints.
+
+    The costs only select candidates. Regret is the average physical error of
+    those choices minus the smallest physical error anywhere in the bank.
+    """
+    left, right = (
+        int(np.argmin(mean_squared_goal_distance(features, goal[None]).cpu().numpy()))
+        for goal in goals
+    )
+    return {
+        "selection_changed": left != right,
+        "success_changed": bool(success[left] != success[right]),
+        "error_change_cm": abs(error_cm[left] - error_cm[right]),
+        "regret_cm": (error_cm[left] + error_cm[right]) / 2 - error_cm.min(),
+    }
+
+
 def run_task(env, model, seed: int, rng: np.random.Generator, photo_dir: Path) -> dict:
+    """Roll out one seeded task and report photo sensitivity for predicted and real endpoints."""
     pre = model.preprocessor
     env_steps = HORIZON * mp.FRAMESKIP
 
@@ -128,20 +148,13 @@ def run_task(env, model, seed: int, rng: np.random.Generator, photo_dir: Path) -
     # 5. Compare the candidates selected with photo L and with photo R.
     row = {"seed": seed, "hand_separation_cm": 100 * hand_separation}
     for name, features in endpoints.items():
-        costs_l = mean_squared_goal_distance(features, goals[0:1]).cpu().numpy()
-        costs_r = mean_squared_goal_distance(features, goals[1:2]).cpu().numpy()
-        sel_l = int(np.argmin(costs_l))
-        sel_r = int(np.argmin(costs_r))
-        row |= {
-            f"{name}_selection_changed": sel_l != sel_r,
-            f"{name}_success_changed": bool(success[sel_l] != success[sel_r]),
-            f"{name}_error_change_cm": abs(error_cm[sel_l] - error_cm[sel_r]),
-            f"{name}_regret_cm": (error_cm[sel_l] + error_cm[sel_r]) / 2 - error_cm.min(),
-        }
+        metrics = compare_photos(features, goals, error_cm, success)
+        row.update({f"{name}_{key}": value for key, value in metrics.items()})
     return row
 
 
 def main() -> None:
+    """Save each photo pair, per-task CSV rows and an aggregate JSON report."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--first-seed", type=int, default=58000)
     parser.add_argument("--num-tasks", type=int, default=16)

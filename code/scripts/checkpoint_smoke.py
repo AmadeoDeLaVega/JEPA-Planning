@@ -22,6 +22,7 @@ from jepa_planning.model import load_world_model  # noqa: E402
 
 
 def pusht_observation() -> dict[str, torch.Tensor]:
+    """Build a single-frame observation from a fixed PushT starting pose."""
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     from evals.simu_env_planning.envs.pusht_env.pusht_env import PushTEnv
 
@@ -38,6 +39,7 @@ def pusht_observation() -> dict[str, torch.Tensor]:
 
 
 def metaworld_observation() -> dict[str, torch.Tensor]:
+    """Return a seeded Meta-World observation in the model's batch and time layout."""
     from jepa_planning import metaworld_push
 
     env = metaworld_push.make_push_env()
@@ -45,7 +47,19 @@ def metaworld_observation() -> dict[str, torch.Tensor]:
     return metaworld_push.observe(env)
 
 
+def predict_one_step(model, observation: dict) -> tuple:
+    """Encode one observation and predict one zero-action chunk without gradients."""
+    with torch.inference_mode():
+        encoded = model.encode(observation)
+        # One zero-action step checks the predictor too. A model action is
+        # 5 env actions (the frameskip) concatenated.
+        actions = torch.zeros((1, 1, model.action_dim), dtype=torch.float32, device=model.device)
+        predicted = model.unroll(encoded, actions)
+    return encoded, predicted
+
+
 def main() -> None:
+    """Report the input and predicted feature shapes and statistics for a checkpoint."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--env", choices=["pusht", "metaworld"], default="pusht")
     parser.add_argument("--device", default="cpu")
@@ -57,12 +71,7 @@ def main() -> None:
     load_seconds = time.perf_counter() - started
 
     observation = pusht_observation() if args.env == "pusht" else metaworld_observation()
-    with torch.inference_mode():
-        encoded = model.encode(observation)
-        # One zero-action step checks the predictor too. A model action is
-        # 5 env actions (the frameskip) concatenated.
-        actions = torch.zeros((1, 1, model.action_dim), dtype=torch.float32, device=model.device)
-        predicted = model.unroll(encoded, actions)
+    encoded, predicted = predict_one_step(model, observation)
 
     result = {
         "env": args.env,

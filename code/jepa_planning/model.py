@@ -49,13 +49,14 @@ def load_world_model(env: str, device: str = "cpu"):
     The decoder heads are left out: they only turn features back into images
     for visualisation.
     """
+    checkpoint = ROOT / "checkpoints" / f"dino_wm_{env}.pth.tar"
+    if not checkpoint.is_file():
+        raise FileNotFoundError(checkpoint)
+
     from app.plan_common.datasets import get_data_stats
     from app.plan_common.datasets.preprocessor import Preprocessor
     from app.plan_common.datasets.transforms import make_inverse_transforms, make_transforms
 
-    checkpoint = ROOT / "checkpoints" / f"dino_wm_{env}.pth.tar"
-    if not checkpoint.is_file():
-        raise FileNotFoundError(checkpoint)
     with CONFIGS[env].open() as handle:
         cfg = yaml.safe_load(handle)
 

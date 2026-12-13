@@ -144,4 +144,5 @@ def linear_goal_distance(
     # [N, ..., D] @ [D, r] applies L to every patch; then sum over the r outputs
     # and average over all patch dimensions.
     projected = (candidate_features - goal_features).matmul(head.transpose(0, 1))
-    return projected.square().sum(dim=-1).flatten(start_dim=1).mean(dim=1)
+    # A batch of single feature vectors [N, D] has one implicit patch per row.
+    return projected.square().sum(dim=-1).reshape(projected.shape[0], -1).mean(dim=1)

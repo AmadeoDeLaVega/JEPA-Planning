@@ -26,6 +26,7 @@ CHECKPOINTS = {
 
 
 def sha256(path: Path) -> str:
+    """Hash a checkpoint in bounded chunks so it need not fit in memory."""
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
@@ -34,13 +35,18 @@ def sha256(path: Path) -> str:
 
 
 def main() -> None:
+    """Select a released checkpoint and resolve its local destination."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--env", choices=CHECKPOINTS, default="pusht")
     parser.add_argument("--output", type=Path, help="default: checkpoints/dino_wm_<env>.pth.tar")
     args = parser.parse_args()
-    url, expected_sha256, expected_bytes = CHECKPOINTS[args.env]
     destination = (args.output or ROOT / "checkpoints" / f"dino_wm_{args.env}.pth.tar").resolve()
+    download(args.env, destination)
 
+
+def download(env: str, destination: Path) -> None:
+    """Install a verified checkpoint atomically, preserving any existing mismatched file."""
+    url, expected_sha256, expected_bytes = CHECKPOINTS[env]
     if destination.is_file() and sha256(destination) == expected_sha256:
         print(f"Checkpoint already verified: {destination}")
         return

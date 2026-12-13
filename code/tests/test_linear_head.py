@@ -164,3 +164,18 @@ def test_sampler_rejects_too_few_targets_or_hands():
         AllocationSampler(pool(), 4, 2, seed=0)
     with pytest.raises(ValueError, match="images"):
         AllocationSampler(np.r_[pool(), [99]], 21, 2, seed=0)
+
+
+def test_single_vector_per_candidate_is_one_implicit_patch():
+    candidates = torch.tensor([[1., 2.], [3., 4.]])
+    goal = torch.tensor([[1., 1.]])
+    head = torch.tensor([[2., 1.]])
+    torch.testing.assert_close(linear_goal_distance(candidates, goal, head), torch.tensor([1., 49.]))
+
+
+def test_linear_distance_rejects_wrong_goal_count_and_head_dtype():
+    candidates = torch.zeros(3, 1, 2)
+    with pytest.raises(ValueError, match="goal batch"):
+        linear_goal_distance(candidates, candidates[:2], torch.eye(2))
+    with pytest.raises(ValueError, match="dtype"):
+        linear_goal_distance(candidates, candidates[:1], torch.eye(2).double())
