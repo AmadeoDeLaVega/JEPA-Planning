@@ -1,13 +1,15 @@
 # Reduced-budget paired closed-loop confirmation on PushT.
-seed: 20261108
-episodes: 6
-goals_per_episode: 4
-target_candidates: 128
-controls_per_chunk: 5
-cem_horizon: 2
-replans: 4
-cem_samples: 64
-cem_elites: 8
-cem_iterations: 2
-batch_size: 16
-action_clip: 2.0
+# Used by code/experiments/run_pusht_multi_goal_closed_loop.py (see
+# docs/pusht_multi_goal.md). The Slurm array overrides `seed` per bank.
+seed: 20261108               # base seed for tasks, goals and CEM draws
+episodes: 6                  # paired episodes per seed bank
+goals_per_episode: 4         # photos rendered; the 1-goal planner uses the first
+target_candidates: 128       # random sequences tried to pick a reachable target
+controls_per_chunk: 5        # controls executed before each replan
+cem_horizon: 2               # planned chunks (2 x 5 = 10 controls)
+replans: 4                   # planning rounds per episode
+cem_samples: 64              # sequences sampled per CEM iteration
+cem_elites: 8                # lowest-cost sequences kept to refit the sampler
+cem_iterations: 2            # CEM refinement iterations per round
+batch_size: 16               # model batch size, for memory and speed only
+action_clip: 2.0             # clip on normalized actions (model mean/std units)

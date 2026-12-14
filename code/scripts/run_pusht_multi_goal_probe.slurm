@@ -1,4 +1,19 @@
 #!/usr/bin/env bash
+# Fixed-bank test of goal photograph averaging on PushT.
+#
+# Runs code/experiments/run_pusht_multi_goal_probe.py as a five-task Slurm array, one task per
+# seed bank (20261008-20261012), at most two at a time, on one GPU each.
+# Each task writes results/pusht_multi_goal_probe/seed_<seed>_job_<job>_<task>/
+# and refuses to overwrite an existing directory.
+#
+# Usage (from the repository root, after docs/reproduction.md setup):
+#   sbatch code/scripts/run_pusht_multi_goal_probe.slurm
+# Then aggregate the completed runs with
+#   code/experiments/summarize_pusht_multi_goal.py --kind probe
+# (see docs/pusht_multi_goal.md or docs/pusht_goal_count_saturation.md).
+#
+# The partition, account, QoS and mail settings below are for the UMIACS
+# Vulcan cluster. Change them before submitting on another cluster.
 #SBATCH --job-name=jepa-multigoal-probe
 #SBATCH --partition=vulcan-ampere
 #SBATCH --account=vulcan-jbhuang

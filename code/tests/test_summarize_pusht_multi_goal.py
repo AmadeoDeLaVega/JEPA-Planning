@@ -1,4 +1,12 @@
-"""Paired hierarchical-bootstrap tests for multi-goal summaries."""
+"""Paired hierarchical-bootstrap tests for multi-goal summaries.
+
+Checks that fixed-bank and closed-loop confirmations use paired task or
+episode differences rather than unpaired method means.
+
+Run from the repository root::
+
+    .venv/bin/python -m pytest code/tests/test_summarize_pusht_multi_goal.py -q
+"""
 
 from experiments.summarize_pusht_multi_goal import (
     aggregate_closed_loop,

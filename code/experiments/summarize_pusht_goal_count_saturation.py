@@ -108,6 +108,7 @@ def _balanced_intervals(
 
 
 def _bank_signs(differences: list[dict]) -> dict:
+    """Count seed banks whose mean paired improvement is positive, zero or negative."""
     grouped = defaultdict(list)
     for row in differences:
         grouped[row["seed"]].append(row["improvement"])
@@ -193,6 +194,7 @@ def aggregate(
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
+    """Write a non-empty list of dictionaries, using the first row as header."""
     with path.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -200,6 +202,7 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 
 
 def main() -> None:
+    """Read every run directory under ``--input`` and write the aggregate CSV files."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

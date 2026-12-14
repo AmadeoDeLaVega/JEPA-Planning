@@ -92,6 +92,7 @@ def validate_config(config: dict) -> None:
 
 
 def _make_environment():
+    """Create the vendored PushT simulator without opening a display window."""
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     from evals.simu_env_planning.envs.pusht_env.pusht_env import PushTEnv
 
@@ -99,6 +100,7 @@ def _make_environment():
 
 
 def _render_states(states: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Render deterministic observations for explicit PushT states."""
     env = _make_environment()
     frames = []
     proprioception = []
@@ -309,6 +311,7 @@ def summarize(episodes: list[dict]) -> list[dict]:
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
+    """Write a non-empty list of dictionaries, using the first row as header."""
     with path.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -316,6 +319,7 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 
 
 def main() -> None:
+    """Build the tasks, run both planners on every episode and write the outputs."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "code/configs/pusht_multi_goal_closed_loop.yaml")
     parser.add_argument("--output", type=Path, default=ROOT / "results/pusht_multi_goal_closed_loop")

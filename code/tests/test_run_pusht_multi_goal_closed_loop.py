@@ -1,4 +1,13 @@
-"""Configuration and aggregation tests for paired closed-loop CEM."""
+"""Configuration and aggregation tests for paired closed-loop CEM.
+
+Checks that the shipped YAML config is valid, that invalid fields are
+rejected, and that per-seed summaries keep the two methods separate.
+Planner pairing is tested in ``test_pusht_multi_goal_planning.py``.
+
+Run from the repository root::
+
+    .venv/bin/python -m pytest code/tests/test_run_pusht_multi_goal_closed_loop.py -q
+"""
 
 from copy import deepcopy
 

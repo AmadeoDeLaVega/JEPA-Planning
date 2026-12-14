@@ -1,4 +1,12 @@
-"""Paired aggregation tests for the goal-count saturation study."""
+"""Paired aggregation tests for the goal-count saturation study.
+
+Checks that adjacent-count and versus-one comparisons are paired within
+tasks and that the confirmation flag follows the documented rule.
+
+Run from the repository root::
+
+    .venv/bin/python -m pytest code/tests/test_summarize_pusht_goal_count_saturation.py -q
+"""
 
 from experiments.summarize_pusht_goal_count_saturation import aggregate
 

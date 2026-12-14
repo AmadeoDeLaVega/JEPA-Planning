@@ -48,6 +48,7 @@ CLOSED_LOOP_METRICS = (
 
 
 def _run_seed(path: Path) -> str:
+    """Return the seed bank of a run directory from its ``metadata.json``."""
     metadata_path = path.parent / "metadata.json"
     if not metadata_path.is_file():
         raise FileNotFoundError(f"missing metadata next to {path}")
@@ -124,6 +125,7 @@ def hierarchical_interval(
 
 
 def _intervals(rows: list[dict], metrics: tuple[str, ...], rng, samples) -> dict:
+    """Return ``<metric>_mean``, ``_low`` and ``_high`` for each metric."""
     output = {}
     for metric in metrics:
         mean, low, high = hierarchical_interval(rows, metric, rng, samples)
@@ -132,6 +134,11 @@ def _intervals(rows: list[dict], metrics: tuple[str, ...], rng, samples) -> dict
 
 
 def _confirmation(differences: list[dict], low: float) -> dict:
+    """Count positive, zero and negative seed means and apply the confirmation rule.
+
+    A comparison is confirmed when the lower interval bound is above zero
+    and at least three seed banks have a positive mean improvement.
+    """
     seed_values = defaultdict(list)
     for row in differences:
         seed_values[row["seed"]].append(row["improvement"])
@@ -236,6 +243,7 @@ def aggregate_closed_loop(
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
+    """Write a non-empty list of dictionaries, using the first row as header."""
     with path.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -243,6 +251,7 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 
 
 def main() -> None:
+    """Read every run directory under ``--input`` and write the aggregate CSV files."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kind", choices=("probe", "closed-loop"), required=True)
     parser.add_argument("--input", type=Path, required=True)

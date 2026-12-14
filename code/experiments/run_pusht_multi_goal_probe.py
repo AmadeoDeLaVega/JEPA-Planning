@@ -103,6 +103,7 @@ def validate_config(config: dict) -> None:
 
 
 def _make_environment():
+    """Create the vendored PushT simulator without opening a display window."""
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     from evals.simu_env_planning.envs.pusht_env.pusht_env import PushTEnv
 
@@ -289,6 +290,7 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 
 
 def main() -> None:
+    """Generate one seed bank, score every goal subset and write the outputs."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "code/configs/pusht_multi_goal_probe.yaml")
     parser.add_argument("--output", type=Path, default=ROOT / "results/pusht_multi_goal_probe")

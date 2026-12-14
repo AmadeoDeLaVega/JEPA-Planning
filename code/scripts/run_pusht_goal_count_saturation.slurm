@@ -1,4 +1,19 @@
 #!/usr/bin/env bash
+# Goal-count study of averaging with up to 32 goal photographs on PushT.
+#
+# Runs code/experiments/run_pusht_goal_count_saturation.py as a five-task Slurm array, one task per
+# seed bank (20261121-20261125), at most two at a time, on one GPU each.
+# Each task writes results/pusht_goal_count_saturation/seed_<seed>_job_<job>_<task>/
+# and refuses to overwrite an existing directory.
+#
+# Usage (from the repository root, after docs/reproduction.md setup):
+#   sbatch code/scripts/run_pusht_goal_count_saturation.slurm
+# Then aggregate the completed runs with
+#   code/experiments/summarize_pusht_goal_count_saturation.py
+# (see docs/pusht_multi_goal.md or docs/pusht_goal_count_saturation.md).
+#
+# The partition, account, QoS and mail settings below are for the UMIACS
+# Vulcan cluster. Change them before submitting on another cluster.
 #SBATCH --job-name=jepa-goal-saturation
 #SBATCH --partition=vulcan-ampere
 #SBATCH --account=vulcan-jbhuang

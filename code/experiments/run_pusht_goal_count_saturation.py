@@ -190,6 +190,7 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 
 
 def main() -> None:
+    """Generate one seed bank, score sampled goal subsets and write the outputs."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--config",

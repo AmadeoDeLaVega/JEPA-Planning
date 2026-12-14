@@ -1,4 +1,13 @@
-"""Fine-grained tests for the PushT multi-goal experiment protocol."""
+"""Fine-grained tests for the PushT multi-goal experiment protocol.
+
+Covers goal-subset enumeration and sampling, the agent-independent pose
+error, subset-averaged selection, the goal-count convergence metrics, action
+chunk sampling and the common CEM random numbers. No checkpoint is needed.
+
+Run from the repository root::
+
+    .venv/bin/python -m pytest code/tests/test_pusht_multi_goal.py -q
+"""
 
 import numpy as np
 import pytest
