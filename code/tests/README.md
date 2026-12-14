@@ -88,3 +88,32 @@ The shell tests copy each launcher into a temporary workspace and substitute
 small executables for installation and training. The smoke commands in
 [the reproduction guide](../../docs/reproduction.md) separately check the
 installed simulators and released checkpoints.
+
+## Goal photograph averaging test guide
+
+These modules test the equivalent-goal averaging experiments described in
+[docs/pusht_multi_goal.md](../../docs/pusht_multi_goal.md) and
+[docs/pusht_goal_count_saturation.md](../../docs/pusht_goal_count_saturation.md).
+They run on the CPU in a few seconds. DINO-WM and the PushT simulator are
+replaced by small stand-ins, so no checkpoint is needed.
+
+```bash
+.venv/bin/python -m pytest -q \
+  code/tests/test_{goal_costs,pusht_multi_goal,pusht_multi_goal_planning}.py \
+  code/tests/test_run_pusht_{multi_goal_probe,multi_goal_closed_loop,goal_count_saturation}.py \
+  code/tests/test_summarize_pusht_{multi_goal,goal_count_saturation}.py
+```
+
+| Source | Test modules | What the checks establish |
+| --- | --- | --- |
+| `jepa_planning/goal_costs.py` | `test_goal_costs.py` | One goal reproduces plain MSE, the averaged cost matches a brute-force mean over pairs, and pairwise costs can be reused for any goal subset. |
+| `jepa_planning/pusht_multi_goal.py` | `test_pusht_multi_goal.py`, `test_pusht_multi_goal_planning.py` | Subsets are exhaustive or uniformly sampled and repeatable, the pose error ignores the agent and wraps angles, ties pick the first candidate, start states stay on the board, and CEM draws repeat per seed and round. |
+| `experiments/run_pusht_multi_goal_probe.py` | `test_run_pusht_multi_goal_probe.py` | The shipped config is valid, bad fields are rejected and subsets are averaged before tasks. |
+| `experiments/run_pusht_goal_count_saturation.py` | `test_run_pusht_goal_count_saturation.py` | The same checks for the 32-photograph study. |
+| `experiments/run_pusht_multi_goal_closed_loop.py` | `test_run_pusht_multi_goal_closed_loop.py`, `test_pusht_multi_goal_planning.py` | Terminal costs do not depend on batch size, CEM lowers the cost and is repeatable, and the one- and four-photo planners get the same start state and the same random draws in every round. |
+| `experiments/summarize_pusht_multi_goal.py` | `test_summarize_pusht_multi_goal.py`, `test_pusht_multi_goal_planning.py` | Confirmations use paired task or episode differences, and the hierarchical bootstrap collapses on constant data and brackets the pooled mean. |
+| `experiments/summarize_pusht_goal_count_saturation.py` | `test_summarize_pusht_goal_count_saturation.py` | Adjacent and versus-one comparisons are paired and the confirmation rule is applied. |
+
+Generating tasks and goal photographs needs the simulator and the released
+checkpoint. Each experiment's `--smoke` option checks that path on the CPU;
+the commands are in the two documents above.

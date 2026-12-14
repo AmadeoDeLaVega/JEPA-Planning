@@ -9,6 +9,20 @@ evaluation, observation encoding, and common CEM random numbers.
 Simulator orchestration and output writing stay in ``code/experiments``. This
 separation lets the numerical protocol be unit tested without loading a DINO-WM
 checkpoint or constructing a PushT environment.
+
+Example: score one candidate bank with every subset of 1, 2 and 4 goals::
+
+    from jepa_planning.pusht_multi_goal import evaluate_goal_counts
+
+    # candidate_features: [N, D] predicted endpoints, goal_features: [K, D]
+    # candidate_poses: [N, 3] simulated T poses, goal_pose: [3] target pose
+    records = evaluate_goal_counts(
+        candidate_features, goal_features, candidate_poses, goal_pose, (1, 2, 4)
+    )
+    # One record per subset with the selected index, its errors and regret.
+
+Tests: ``code/tests/test_pusht_multi_goal.py`` and
+``code/tests/test_pusht_multi_goal_planning.py``.
 """
 
 from __future__ import annotations

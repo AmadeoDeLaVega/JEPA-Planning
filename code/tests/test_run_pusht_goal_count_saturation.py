@@ -1,4 +1,12 @@
-"""Configuration and aggregation tests for goal-count saturation."""
+"""Configuration and aggregation tests for goal-count saturation.
+
+Checks that the shipped YAML config is valid, that invalid fields are
+rejected, and that per-seed summaries average subsets before tasks.
+
+Run from the repository root::
+
+    .venv/bin/python -m pytest code/tests/test_run_pusht_goal_count_saturation.py -q
+"""
 
 from copy import deepcopy
 

@@ -1,9 +1,11 @@
 # Fixed action-bank confirmation of equivalent-goal averaging on PushT.
-seed: 20261008
-tasks: 30
-candidates_per_task: 64
-goals_per_task: 8
-goal_counts: [1, 2, 4, 8]
-controls_per_candidate: 5
-batch_size: 16
-action_clip: 2.0
+# Used by code/experiments/run_pusht_multi_goal_probe.py (see
+# docs/pusht_multi_goal.md). The Slurm array overrides `seed` per bank.
+seed: 20261008               # base seed for initial states, actions and goals
+tasks: 30                    # start states (tasks) per seed bank
+candidates_per_task: 64      # shared action sequences scored by every cost
+goals_per_task: 8            # goal photographs per target (same T, new agent)
+goal_counts: [1, 2, 4, 8]    # K values; every K-subset of the photos is scored
+controls_per_candidate: 5    # controls in each candidate sequence
+batch_size: 16               # model batch size, for memory and speed only
+action_clip: 2.0             # clip on normalized actions (model mean/std units)

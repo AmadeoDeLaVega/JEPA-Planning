@@ -1,10 +1,12 @@
 # PushT goal-count saturation study with a 32-image equivalent-goal pool.
-seed: 20261121
-tasks: 30
-candidates_per_task: 64
-goals_per_task: 32
-goal_counts: [1, 2, 4, 8, 16, 32]
-max_subsets_per_count: 64
-controls_per_candidate: 5
-batch_size: 16
-action_clip: 2.0
+# Used by code/experiments/run_pusht_goal_count_saturation.py (see
+# docs/pusht_goal_count_saturation.md). The Slurm array overrides `seed`.
+seed: 20261121               # base seed for initial states, actions and goals
+tasks: 30                    # start states (tasks) per seed bank
+candidates_per_task: 64      # shared action sequences scored by every cost
+goals_per_task: 32           # goal photographs per target (same T, new agent)
+goal_counts: [1, 2, 4, 8, 16, 32]  # K values compared
+max_subsets_per_count: 64    # subsets sampled per K; all kept if fewer exist
+controls_per_candidate: 5    # controls in each candidate sequence
+batch_size: 16               # model batch size, for memory and speed only
+action_clip: 2.0             # clip on normalized actions (model mean/std units)
